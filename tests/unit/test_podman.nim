@@ -1232,7 +1232,8 @@ proc main() =
       ))
       doAssert cmdWs.isSome()
       let cmdText = cmdWs.get().derivedText
-      doAssert "ENTRYPOINT [\"/chalk\",\"exec\",\"--heartbeat\",\"--\"]" in cmdText
+      doAssert "ENTRYPOINT [\"/chalk\",\"exec\",\"--\"]" in cmdText
+      doAssert "\"--heartbeat\"" notin cmdText
       doAssert "CMD [\"/bin/bash\"]" in cmdText
 
       # Same, but the final stage declared the CMD itself, so it is already in

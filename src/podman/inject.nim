@@ -231,7 +231,6 @@ proc formatPodmanChalkExec(entrypoint: JsonNode): string =
   var arr = newJArray()
   arr.add(%"/chalk")
   arr.add(%"exec")
-  arr.add(%"--heartbeat")
   if entrypoint != nil and entrypoint.kind == JArray and len(entrypoint) > 0:
     arr.add(%"--exec-command-name")
     arr.add(entrypoint[0])

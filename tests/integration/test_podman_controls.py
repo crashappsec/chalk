@@ -356,7 +356,8 @@ with tempfile.TemporaryDirectory(prefix="podman-controls-") as temp:
         'FROM scratch\nENTRYPOINT ["/bin/true"]\n',
     )
     default_derived = assert_instrumented(default_case)
-    assert 'ENTRYPOINT ["/chalk","exec","--heartbeat"' in default_derived
+    assert 'ENTRYPOINT ["/chalk","exec","--exec-command-name"' in default_derived
+    assert '"--heartbeat"' not in default_derived
     evidence.append({"case": default_case["name"], "instrumented": True})
 
     nonroot_case = invoke(
@@ -381,7 +382,8 @@ with tempfile.TemporaryDirectory(prefix="podman-controls-") as temp:
         "docker.wrap_entrypoint = false\n",
     )
     cmd_derived = assert_instrumented(cmd_case)
-    assert 'ENTRYPOINT ["/chalk","exec","--heartbeat","--"]' in cmd_derived
+    assert 'ENTRYPOINT ["/chalk","exec","--"]' in cmd_derived
+    assert '"--heartbeat"' not in cmd_derived
     assert cmd_derived.count('CMD ["/bin/true"]') == 1
     evidence.append(
         {
