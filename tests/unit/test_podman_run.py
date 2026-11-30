@@ -430,7 +430,9 @@ class TestPodmanRun(unittest.TestCase):
 
     def test_preserves_unrelated_ld_preload_entries_when_stripping_co_monitor(self):
         env = dict(os.environ)
-        env["LD_PRELOAD"] = "/usr/lib/libfoo.so:/mnt/curiosity-123/co-monitor /usr/lib/libbar.so"
+        env["LD_PRELOAD"] = (
+            "/usr/lib/libfoo.so:/mnt/curiosity-123/co-monitor /usr/lib/libbar.so"
+        )
         env["KEEP_ME"] = "ok"
         proc = subprocess.run(
             [str(self.probe), "runner-curiosity-exec"],
