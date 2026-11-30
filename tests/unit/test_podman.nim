@@ -1268,6 +1268,29 @@ proc main() =
       doAssert spliceWs.isSome()
       let derived = spliceWs.get().derivedText
       doAssert derived.startsWith("FROM scratch AS chosen\r\nCMD [\"chosen\"]\r\n")
+      doAssert "LABEL " notin derived
+
+      let labeledWs = preparePodmanBuild(PodmanBuildSpec(
+        containerfileText: spliceText,
+        startup:           spliceParsed.config.get(),
+        startupPlan:       some(StartupPlan(
+          entrypoint: parseJson("[\"/bin/true\"]"),
+          emitCmd:    true,
+          cmd:        parseJson("[\"chosen\"]"),
+          binding:    BaseBinding(kind: bbScratch),
+        )),
+        resolvedContext:   source,
+        labelInstructions: @[
+          "LABEL run.crashoverride.team=\"platform\"",
+          "LABEL run.crashoverride.branch=\"main\"",
+        ],
+      ))
+      doAssert labeledWs.isSome()
+      let labeledDerived = labeledWs.get().derivedText
+      doAssert "LABEL run.crashoverride.team=\"platform\"\n" in labeledDerived
+      doAssert "LABEL run.crashoverride.branch=\"main\"\n" in labeledDerived
+      doAssert labeledDerived.find("LABEL run.crashoverride.team=\"platform\"") <
+        labeledDerived.find("FROM scratch AS other")
       doAssert derived.endsWith("FROM scratch AS other\r\n")
       doAssert "COPY --from=" in derived
       doAssert derived.find("COPY --from=") < derived.find("FROM scratch AS other")
