@@ -24,6 +24,8 @@
 
 #include "run.h"
 
+extern char **environ;
+
 static volatile sig_atomic_t g_forwarded;
 static const int g_preserved_signals[] = {
   SIGHUP, SIGINT, SIGQUIT, SIGILL, SIGABRT, SIGFPE, SIGBUS, SIGSEGV,
@@ -88,10 +90,169 @@ static void restore_original_process_state(void)
   sigprocmask(SIG_SETMASK, &g_original_mask, NULL);
 }
 
+static int is_preload_delim(char c)
+{
+  return c == ':' || c == ' ' || c == '\t';
+}
+
+static int token_has_curiosity_monitor(const char *tok, size_t len)
+{
+  const char needle[] = "co-monitor";
+  const size_t nlen = sizeof needle - 1;
+  size_t i;
+
+  if (len < nlen) {
+    return 0;
+  }
+  for (i = 0; i + nlen <= len; i++) {
+    if (memcmp(tok + i, needle, nlen) == 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static const char *find_env_value(const char *name)
+{
+  size_t nlen;
+  char **p;
+
+  if (environ == NULL || name == NULL) {
+    return NULL;
+  }
+  nlen = strlen(name);
+  for (p = environ; *p != NULL; p++) {
+    if (strncmp(*p, name, nlen) == 0 && (*p)[nlen] == '=') {
+      return *p + nlen + 1;
+    }
+  }
+  return NULL;
+}
+
+int chalk_podman_curiosity_preload_present(void)
+{
+  const char *val = find_env_value("LD_PRELOAD");
+  const char *cur;
+
+  if (val == NULL || *val == '\0') {
+    return 0;
+  }
+  cur = val;
+  while (*cur != '\0') {
+    const char *start;
+    while (*cur != '\0' && is_preload_delim(*cur)) {
+      cur++;
+    }
+    start = cur;
+    while (*cur != '\0' && !is_preload_delim(*cur)) {
+      cur++;
+    }
+    if (cur > start && token_has_curiosity_monitor(start, (size_t)(cur - start))) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static char *filter_ld_preload_entry(const char *val)
+{
+  size_t cap = strlen("LD_PRELOAD=") + strlen(val) + 1;
+  char *buf = malloc(cap);
+  size_t out_len = 0;
+  const char *cur = val;
+  int kept = 0;
+
+  if (buf == NULL) {
+    return NULL;
+  }
+  memcpy(buf, "LD_PRELOAD=", 11);
+  out_len = 11;
+
+  while (*cur != '\0') {
+    const char *start;
+    size_t tok_len;
+    while (*cur != '\0' && is_preload_delim(*cur)) {
+      cur++;
+    }
+    start = cur;
+    while (*cur != '\0' && !is_preload_delim(*cur)) {
+      cur++;
+    }
+    tok_len = (size_t)(cur - start);
+    if (tok_len == 0 || token_has_curiosity_monitor(start, tok_len)) {
+      continue;
+    }
+    if (kept > 0) {
+      buf[out_len++] = ':';
+    }
+    memcpy(buf + out_len, start, tok_len);
+    out_len += tok_len;
+    kept++;
+  }
+  if (kept == 0) {
+    free(buf);
+    return NULL;
+  }
+  buf[out_len] = '\0';
+  return buf;
+}
+
+static int should_drop_env_entry(const char *entry)
+{
+  return strncmp(entry, "CURIOSITY_SOCKET_NAME=", 22) == 0 ||
+         strncmp(entry, "CURIOSITY_ROOT=", 15) == 0;
+}
+
+static void free_sanitized_envp(char **envp, char *owned_preload)
+{
+  free(owned_preload);
+  free(envp);
+}
+
+static char **build_sanitized_envp(char **owned_preload_out)
+{
+  size_t count = 0;
+  size_t out_idx = 0;
+  char **envp;
+  char **p;
+
+  *owned_preload_out = NULL;
+  if (environ == NULL) {
+    return NULL;
+  }
+  for (p = environ; *p != NULL; p++) {
+    count++;
+  }
+  envp = calloc(count + 1, sizeof(char *));
+  if (envp == NULL) {
+    return NULL;
+  }
+  for (p = environ; *p != NULL; p++) {
+    if (should_drop_env_entry(*p)) {
+      continue;
+    }
+    if (strncmp(*p, "LD_PRELOAD=", 11) == 0) {
+      char *filtered = filter_ld_preload_entry(*p + 11);
+      if (filtered != NULL) {
+        *owned_preload_out = filtered;
+        envp[out_idx++] = filtered;
+      }
+      continue;
+    }
+    envp[out_idx++] = *p;
+  }
+  envp[out_idx] = NULL;
+  return envp;
+}
+
 int chalk_podman_exec_replacing_self(const char *exe, char *const argv[])
 {
+  char *owned_preload = NULL;
+  char **envp = build_sanitized_envp(&owned_preload);
+
   restore_original_process_state();
-  execv(exe, argv);
+  execve(exe, argv, envp != NULL ? envp : environ);
+  free_sanitized_envp(envp, owned_preload);
   return -1;
 }
 
@@ -206,6 +367,8 @@ int chalk_podman_run_attached_timed(const char *exe, char *const argv[],
   sigset_t block, oldmask, waitmask;
   size_t out_len = 0;
   size_t err_len = 0;
+  char *owned_preload = NULL;
+  char **child_envp = NULL;
   int i;
 
   memset(out, 0, sizeof *out);
@@ -213,13 +376,17 @@ int chalk_podman_run_attached_timed(const char *exe, char *const argv[],
   out->exit_code = 127;
   g_forwarded = 0;
 
+  child_envp = build_sanitized_envp(&owned_preload);
+
   if (pipe(errpipe) != 0) {
+    free_sanitized_envp(child_envp, owned_preload);
     return -1;
   }
   if (set_cloexec(errpipe[0]) != 0 || set_cloexec(errpipe[1]) != 0 ||
       set_nonblocking(errpipe[0]) != 0) {
     close(errpipe[0]);
     close(errpipe[1]);
+    free_sanitized_envp(child_envp, owned_preload);
     return -1;
   }
   if (capture) {
@@ -230,6 +397,7 @@ int chalk_podman_run_attached_timed(const char *exe, char *const argv[],
         close(outpipe[0]);
         close(outpipe[1]);
       }
+      free_sanitized_envp(child_envp, owned_preload);
       return -1;
     }
   }
@@ -251,6 +419,7 @@ int chalk_podman_run_attached_timed(const char *exe, char *const argv[],
       close(errcap[0]);
       close(errcap[1]);
     }
+    free_sanitized_envp(child_envp, owned_preload);
     return -1;
   }
 
@@ -272,13 +441,15 @@ int chalk_podman_run_attached_timed(const char *exe, char *const argv[],
       close(errcap[0]);
       close(errcap[1]);
     }
-    execv(exe, argv);
+    execve(exe, argv, child_envp != NULL ? child_envp : environ);
     {
       int saved = errno;
       write(errpipe[1], &saved, sizeof saved);
     }
     _exit(127);
   }
+
+  free_sanitized_envp(child_envp, owned_preload);
 
   setpgid(pid, pid);
   pgid = pid;

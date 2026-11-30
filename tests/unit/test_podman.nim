@@ -1485,3 +1485,8 @@ block heredocWhitespaceAndInlineHashAreNotShellComments:
       doAssert parsed.issue.isSome()
       assertEq(parsed.issue.get().kind, cfikUnsupportedForm)
       assertEq(parsed.issue.get().line, some(2))
+
+block curiosityIgnoredNoticeMentionsPodman:
+  let notice = formatPodmanCuriosityIgnoredNotice()
+  doAssert "Curiosity not supported on Podman" in notice,
+    "expected Curiosity notice to state Podman is unsupported, got: " & notice

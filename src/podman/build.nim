@@ -176,6 +176,33 @@ proc virtualChalkEnabled(): bool =
     return false
   return attrGetOpt[bool]("virtual_chalk").get(false)
 
+proc curiosityConfigPresent(): bool =
+  if con4mRuntime == nil:
+    return false
+  try:
+    if attrGetOpt[bool]("report_template.crashoverride.key._X_BUILD_OBSERVABLES.use").get(false):
+      return true
+    if attrGetOpt[bool]("report_template.crashoverride.key._X_CURIOSITY_LOGS.use").get(false):
+      return true
+  except:
+    discard
+  return false
+
+proc curiosityConfiguredOrActive*(): bool =
+  return curiosityPreloadPresent() or
+         getEnv("CURIOSITY_ROOT") != "" or
+         getEnv("CURIOSITY_SOCKET_NAME") != "" or
+         curiosityConfigPresent()
+
+proc maybeNotifyCuriosityIgnored(recordInReport: bool, notified: var bool) =
+  if not curiosityConfiguredOrActive():
+    return
+  if not notified:
+    emitPodmanCuriosityIgnoredNotice()
+    notified = true
+  if recordInReport:
+    warn("podman: " & PodmanCuriosityNoticeText)
+
 proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
   let route = classifyPodmanArgs(args)
   if exe == "":
@@ -197,14 +224,17 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
       ))
     return 127
 
+  var curiosityNotified = false
   let isBuild = route.kind == prInstrument or
                 (route.kind == prPassThrough and route.skip.isSome() and
                  route.skip.get().operation == poBuild)
   if isBuild and virtualChalkEnabled():
+    maybeNotifyCuriosityIgnored(recordInReport = false, notified = curiosityNotified)
     emitPodmanVirtualBuildNotice()
     execReplacingSelf(exe, route.originalArgs)
 
   if route.kind == prInstrument and not podmanWrapEntrypointEnabled():
+    maybeNotifyCuriosityIgnored(recordInReport = false, notified = curiosityNotified)
     execReplacingSelf(exe, route.spec.originalArgs)
 
   if route.kind in {prInstrument, prPush, prPull}:
@@ -212,6 +242,8 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
 
 
   if route.kind == prPassThrough:
+    if isBuild:
+      maybeNotifyCuriosityIgnored(recordInReport = false, notified = curiosityNotified)
     if route.skip.isSome():
       emitPodmanSkip(route.skip.get())
     execReplacingSelf(exe, route.originalArgs)
@@ -291,6 +323,7 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
     beginAcceptedCollection(spec)
   except:
     return failOpenOriginal(exe, spec, pasCollectionInitialization)
+  maybeNotifyCuriosityIgnored(recordInReport = true, notified = curiosityNotified)
 
   let wsOpt = preparePodmanBuild(spec, chalkPath)
   if wsOpt.isNone():
