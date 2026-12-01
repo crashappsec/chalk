@@ -113,15 +113,20 @@ proc preparePodmanChalk(spec: podman_types.PodmanBuildSpec,
   redactCollectedArgs(spec, chalk)
   return some(chalk)
 
-proc finalizePodmanMark(chalk: ChalkObj,
+proc finalizePodmanMark(spec: podman_types.PodmanBuildSpec,
+                        chalk: ChalkObj,
                         ws: podman_types.PodmanWorkspace,
                         addedLabels: OrderedTableRef[string, string]) =
-  chalk.collectedData.setIfNeeded("DOCKER_FILE_CHALKED", ws.derivedText)
-  chalk.collectedData.setIfNeeded("DOCKER_CHALK_ADDED_LABELS", addedLabels)
+  # Serialize /chalk.json before adding post-wrap build-mutation fields so
+  # embedded metadata matches what collectChalkTimeArtifactInfo hashed/signed
+  # (mirroring Docker's collectBeforeBuild ordering in src/docker/build.nim).
   let mark = chalk.getChalkMarkAsStr()
   writeFile(ws.assetContext / "chalk.json", mark)
   discard chmodFilePermissions(ws.assetContext / "chalk.json", "0444")
   chalk.marked = true
+  chalk.collectedData.setIfNeeded("DOCKER_FILE_CHALKED", ws.derivedText)
+  chalk.collectedData.setIfNeeded("DOCKER_CHALK_ADDED_LABELS", addedLabels)
+  redactCollectedArgs(spec, chalk)
 
 proc finalizeImage(exe: string, spec: podman_types.PodmanBuildSpec,
                    ws: podman_types.PodmanWorkspace, chalk: ChalkObj,
@@ -333,7 +338,7 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
   let ws = wsOpt.get()
 
   try:
-    finalizePodmanMark(chalk, ws, labels.addedLabels)
+    finalizePodmanMark(spec, chalk, ws, labels.addedLabels)
   except:
     return failOpenOriginal(exe, spec, pasMarkCreation)
   let workingDir = getCurrentDir()

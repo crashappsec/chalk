@@ -220,7 +220,11 @@ def check_descendant_users(root, prefix, env, ledger):
 def check_image_labels(root: Path, binary: Path, env: dict[str, str], ledger: Path):
     context = root / "image-labels"
     context.mkdir()
-    recipe = f'FROM {DEFAULT_BASE_IMAGE}\nCMD ["/bin/true"]\n'
+    recipe = (
+        f"FROM {DEFAULT_BASE_IMAGE}\n"
+        "ARG TOKEN=secret-label-value\n"
+        'CMD ["/bin/true"]\n'
+    )
     (context / "Containerfile").write_text(recipe)
     run(["git", "-C", str(context), "init", "-b", "main"])
     run(["git", "-C", str(context), "config", "user.name", "Podman Tester"])
@@ -241,7 +245,10 @@ def check_image_labels(root: Path, binary: Path, env: dict[str, str], ledger: Pa
     commit_sha = run(["git", "-C", str(context), "rev-parse", "HEAD"]).stdout.strip()
 
     enabled_cfg = context / "labels-enabled.c4m"
-    enabled_cfg.write_text('docker.custom_labels: {"team": "platform"}\n')
+    enabled_cfg.write_text(
+        'docker.custom_labels: {"team": "platform"}\n'
+        'outconf.build.mark_template = "mark_large"\n'
+    )
     enabled_image = "localhost/chalk-podman-labels-on-" + uuid.uuid4().hex
     images.append(enabled_image)
     ledger.write_text("")
@@ -258,12 +265,25 @@ def check_image_labels(root: Path, binary: Path, env: dict[str, str], ledger: Pa
             "podman",
             "build",
             "--pull=never",
+            "--build-arg",
+            "TOKEN=secret-label-value",
             "--tag",
             enabled_image,
             str(context),
         ],
         env=env,
     )
+    enabled_container = run(
+        [engine, "create", "--entrypoint", "/bin/true", enabled_image]
+    ).stdout.strip()
+    containers.append(enabled_container)
+    enabled_mark_path = context / "labels-enabled-mark.json"
+    run([engine, "cp", enabled_container + ":/chalk.json", str(enabled_mark_path)])
+    enabled_mark_raw = enabled_mark_path.read_text()
+    assert "secret-label-value" not in enabled_mark_raw, enabled_mark_raw
+    enabled_mark = json.loads(enabled_mark_raw)
+    assert "DOCKER_CHALK_ADDED_LABELS" not in enabled_mark, enabled_mark
+    assert "DOCKER_FILE_CHALKED" not in enabled_mark, enabled_mark
     enabled_labels = (
         json.loads(run([engine, "image", "inspect", enabled_image]).stdout)[0][
             "Config"
