@@ -133,6 +133,7 @@ def invoke(
     instrumented_status=None,
     launch_fault=None,
     extra_env=None,
+    log_level="error",
 ):
     case_root = root / name
     home = case_root / "home"
@@ -205,7 +206,7 @@ def invoke(
             "--use-embedded-config",
             "--skip-custom-reports",
             "--no-color",
-            "--log-level=error",
+            f"--log-level={log_level}",
             *extra_flags,
             "podman",
         ]
@@ -419,6 +420,7 @@ with tempfile.TemporaryDirectory(prefix="podman-controls-") as temp:
         'FROM scratch\nENTRYPOINT ["/bin/true"]\n',
         config_text=(
             'chalk_log_level = "warn"\n'
+            'podman_log_level = "info"\n'
             "func dummy_build_observables(contexts) {\n"
             '  return ""\n'
             "}\n"
@@ -432,7 +434,7 @@ with tempfile.TemporaryDirectory(prefix="podman-controls-") as temp:
             "}\n"
             'outconf.env.report_template = "custom_curiosity"\n'
         ),
-        extra_flags=("--log-level=info",),
+        log_level="info",
         extra_env={
             "LD_PRELOAD": None,
             "CURIOSITY_ROOT": None,
