@@ -267,6 +267,8 @@ proc chalkInstructionBlock(spec: podman_types.PodmanBuildSpec,
   result = "RUN " & guardFlags &
     "--mount=type=bind,from=" & contextName & ",source=.,target=" & helperRoot &
     " [\"" & helperRoot & "/chalk\", \"" & podmanGuardCommand & "\"]\n"
+  for labelCmd in spec.labelInstructions:
+    result.add(labelCmd & "\n")
   result.add("COPY --from=" & contextName & " --chmod=0755 chalk /chalk\n")
   result.add("COPY --from=" & contextName & " --chmod=0444 chalk.json /chalk.json\n")
   # An entrypoint that is already `/chalk exec ...` came from a chalked base

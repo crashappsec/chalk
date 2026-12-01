@@ -11,6 +11,7 @@ import std/[
   unicode,
 ]
 import ".."/[
+  config,
   types,
   utils/json,
   utils/strings,
@@ -135,6 +136,33 @@ proc addLabelCmds*(self: var seq[string], labels: TableRef[string, string]) =
 proc addLabelCmds*(self: var seq[string], labels: ChalkDict) =
   for k, v in labels:
     self.addLabelCmd(k, v.boxToJson())
+
+proc collectLabelInstructions*(chalk: ChalkObj): tuple[
+    addedLabels: OrderedTableRef[string, string],
+    instructions: seq[string],
+  ] =
+  result.addedLabels = newOrderedTable[string, string]()
+  result.instructions = @[]
+  if con4mRuntime == nil:
+    return
+  let labelOpt = attrGetOpt[TableRef[string, string]]("docker.custom_labels")
+  if labelOpt.isSome():
+    for k, v in labelOpt.get():
+      result.addedLabels[k] = v
+    result.instructions.addLabelCmds(labelOpt.get())
+  let labelTemplName = attrGet[string]("docker.label_template")
+  if labelTemplName == "":
+    return
+  let
+    labelTemplate   = "mark_template." & labelTemplName
+    hostLabelsToAdd = hostInfo.filterByTemplate(labelTemplate)
+    artLabelsToAdd  = chalk.collectedData.filterByTemplate(labelTemplate)
+  for k, v in hostLabelsToAdd:
+    result.addedLabels[k] = if v.kind == MkStr: unpack[string](v) else: v.boxToJson()
+  for k, v in artLabelsToAdd:
+    result.addedLabels[k] = if v.kind == MkStr: unpack[string](v) else: v.boxToJson()
+  result.instructions.addLabelCmds(hostLabelsToAdd)
+  result.instructions.addLabelCmds(artLabelsToAdd)
 
 proc formatChalkExec*(args: JsonNode = newJArray()): string =
   var

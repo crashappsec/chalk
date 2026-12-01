@@ -1269,6 +1269,7 @@ proc main() =
       doAssert spliceWs.isSome()
       let derived = spliceWs.get().derivedText
       doAssert derived.startsWith("FROM scratch AS chosen\r\nCMD [\"chosen\"]\r\n")
+      doAssert "LABEL " notin derived
       doAssert derived.endsWith("FROM scratch AS other\r\n")
       doAssert "COPY --from=" in derived
       doAssert derived.find("COPY --from=") < derived.find("FROM scratch AS other")
@@ -1276,6 +1277,28 @@ proc main() =
       let suffix = spliceText[spliceParsed.config.get().injectAt.get() .. ^1]
       assertEq(derived[0 ..< len(prefix)], prefix)
       assertEq(derived[len(derived) - len(suffix) .. ^1], suffix)
+
+      let labeledWs = preparePodmanBuild(PodmanBuildSpec(
+        containerfileText: spliceText,
+        startup:           spliceParsed.config.get(),
+        startupPlan:       some(StartupPlan(
+          entrypoint: parseJson("[\"/bin/true\"]"),
+          emitCmd:    true,
+          cmd:        parseJson("[\"chosen\"]"),
+          binding:    BaseBinding(kind: bbScratch),
+        )),
+        resolvedContext:   source,
+        labelInstructions: @[
+          "LABEL run.crashoverride.team=\"platform\"",
+          "LABEL run.crashoverride.branch=\"main\"",
+        ],
+      ))
+      doAssert labeledWs.isSome()
+      let labeledDerived = labeledWs.get().derivedText
+      doAssert "LABEL run.crashoverride.team=\"platform\"\n" in labeledDerived
+      doAssert "LABEL run.crashoverride.branch=\"main\"\n" in labeledDerived
+      doAssert labeledDerived.find("LABEL run.crashoverride.team=\"platform\"") <
+        labeledDerived.find("FROM scratch AS other")
     finally:
       if tmpExisted:
         putEnv("TMPDIR", tmpValue)

@@ -217,6 +217,136 @@ def check_descendant_users(root, prefix, env, ledger):
             save()
 
 
+def check_image_labels(root: Path, binary: Path, env: dict[str, str], ledger: Path):
+    context = root / "image-labels"
+    context.mkdir()
+    recipe = (
+        f"FROM {DEFAULT_BASE_IMAGE}\n"
+        "ARG TOKEN=secret-label-value\n"
+        'CMD ["/bin/true"]\n'
+    )
+    (context / "Containerfile").write_text(recipe)
+    run(["git", "-C", str(context), "init", "-b", "main"])
+    run(["git", "-C", str(context), "config", "user.name", "Podman Tester"])
+    run(["git", "-C", str(context), "config", "user.email", "podman@example.com"])
+    run(
+        [
+            "git",
+            "-C",
+            str(context),
+            "remote",
+            "add",
+            "origin",
+            "https://example.com/crashappsec/podman-labels.git",
+        ]
+    )
+    run(["git", "-C", str(context), "add", "Containerfile"])
+    run(["git", "-C", str(context), "commit", "-m", "initial"])
+    commit_sha = run(["git", "-C", str(context), "rev-parse", "HEAD"]).stdout.strip()
+
+    enabled_cfg = context / "labels-enabled.c4m"
+    enabled_cfg.write_text(
+        'docker.custom_labels: {"team": "platform"}\n'
+        'outconf.build.mark_template = "mark_large"\n'
+    )
+    enabled_image = "localhost/chalk-podman-labels-on-" + uuid.uuid4().hex
+    images.append(enabled_image)
+    ledger.write_text("")
+    run(
+        [
+            str(binary),
+            "--config-file=" + str(enabled_cfg),
+            "--use-embedded-config",
+            "--no-color",
+            "--no-run-sbom-tools",
+            "--no-run-sast-tools",
+            "--skip-command-report",
+            "--skip-custom-reports",
+            "podman",
+            "build",
+            "--pull=never",
+            "--build-arg",
+            "TOKEN=secret-label-value",
+            "--tag",
+            enabled_image,
+            str(context),
+        ],
+        env=env,
+    )
+    enabled_container = run(
+        [engine, "create", "--entrypoint", "/bin/true", enabled_image]
+    ).stdout.strip()
+    containers.append(enabled_container)
+    enabled_mark_path = context / "labels-enabled-mark.json"
+    run([engine, "cp", enabled_container + ":/chalk.json", str(enabled_mark_path)])
+    enabled_mark_raw = enabled_mark_path.read_text()
+    assert "secret-label-value" not in enabled_mark_raw, enabled_mark_raw
+    enabled_mark = json.loads(enabled_mark_raw)
+    assert "DOCKER_CHALK_ADDED_LABELS" not in enabled_mark, enabled_mark
+    assert "DOCKER_FILE_CHALKED" not in enabled_mark, enabled_mark
+    enabled_labels = (
+        json.loads(run([engine, "image", "inspect", enabled_image]).stdout)[0][
+            "Config"
+        ].get("Labels")
+        or {}
+    )
+    assert enabled_labels.get("run.crashoverride.team") == "platform", enabled_labels
+    assert enabled_labels.get("run.crashoverride.branch") == "main", enabled_labels
+    assert (
+        enabled_labels.get("run.crashoverride.commit-id") == commit_sha
+    ), enabled_labels
+    assert (
+        enabled_labels.get("run.crashoverride.origin-uri")
+        == "https://example.com/crashappsec/podman-labels.git"
+    ), enabled_labels
+    assert "Podman Tester" in (
+        enabled_labels.get("run.crashoverride.author") or ""
+    ), enabled_labels
+
+    disabled_cfg = context / "labels-disabled.c4m"
+    disabled_cfg.write_text('docker.label_template = ""\n')
+    disabled_image = "localhost/chalk-podman-labels-off-" + uuid.uuid4().hex
+    images.append(disabled_image)
+    ledger.write_text("")
+    run(
+        [
+            str(binary),
+            "--config-file=" + str(disabled_cfg),
+            "--use-embedded-config",
+            "--no-color",
+            "--no-run-sbom-tools",
+            "--no-run-sast-tools",
+            "--skip-command-report",
+            "--skip-custom-reports",
+            "podman",
+            "build",
+            "--pull=never",
+            "--tag",
+            disabled_image,
+            str(context),
+        ],
+        env=env,
+    )
+    disabled_labels = (
+        json.loads(run([engine, "image", "inspect", disabled_image]).stdout)[0][
+            "Config"
+        ].get("Labels")
+        or {}
+    )
+    unexpected = [k for k in disabled_labels if k.startswith("run.crashoverride.")]
+    assert not unexpected, (unexpected, disabled_labels)
+
+    record["cases"].append(
+        {
+            "name": "image-labels-parity",
+            "passed": True,
+            "enabled_labels": enabled_labels,
+            "disabled_labels": disabled_labels,
+        }
+    )
+    save()
+
+
 try:
     info = json.loads(run([engine, "info", "--format", "json"]).stdout)
     record["engine"] = info
@@ -453,6 +583,7 @@ try:
             save()
         check_reserved_paths(root, prefix, env, ledger)
         check_descendant_users(root, prefix, env, ledger)
+        check_image_labels(root, binary, env, ledger)
     record["passed"] = True
 finally:
     for container in containers:

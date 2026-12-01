@@ -128,6 +128,7 @@ type
     startupPlan*:           Option[StartupPlan]
     sbom*:                  PodmanSbomNativeOutputs
     authfile*:              string
+    labelInstructions*:     seq[string]
 
   PodmanRoute* = object
     originalArgs*:     seq[string]
