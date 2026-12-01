@@ -92,24 +92,24 @@ static void restore_original_process_state(void)
 
 static int is_preload_delim(char c)
 {
-  return c == ':' || c == ' ' || c == '\t';
+  return c == ':' || c == ' ';
 }
 
 static int token_has_curiosity_monitor(const char *tok, size_t len)
 {
-  const char needle[] = "co-monitor";
-  const size_t nlen = sizeof needle - 1;
+  const char target[] = "co-monitor";
+  const size_t target_len = sizeof target - 1;
+  const char *base = tok;
+  size_t base_len = len;
   size_t i;
 
-  if (len < nlen) {
-    return 0;
-  }
-  for (i = 0; i + nlen <= len; i++) {
-    if (memcmp(tok + i, needle, nlen) == 0) {
-      return 1;
+  for (i = 0; i < len; i++) {
+    if (tok[i] == '/') {
+      base = tok + i + 1;
+      base_len = len - i - 1;
     }
   }
-  return 0;
+  return base_len == target_len && memcmp(base, target, target_len) == 0;
 }
 
 static const char *find_env_value(const char *name)
@@ -154,7 +154,7 @@ int chalk_podman_curiosity_preload_present(void)
   return 0;
 }
 
-static char *filter_ld_preload_entry(const char *val)
+static int filter_ld_preload_entry(const char *val, char **out_entry)
 {
   size_t cap = strlen("LD_PRELOAD=") + strlen(val) + 1;
   char *buf = malloc(cap);
@@ -162,8 +162,9 @@ static char *filter_ld_preload_entry(const char *val)
   const char *cur = val;
   int kept = 0;
 
+  *out_entry = NULL;
   if (buf == NULL) {
-    return NULL;
+    return -1;
   }
   memcpy(buf, "LD_PRELOAD=", 11);
   out_len = 11;
@@ -191,10 +192,11 @@ static char *filter_ld_preload_entry(const char *val)
   }
   if (kept == 0) {
     free(buf);
-    return NULL;
+    return 0;
   }
   buf[out_len] = '\0';
-  return buf;
+  *out_entry = buf;
+  return 0;
 }
 
 static int should_drop_env_entry(const char *entry)
@@ -207,6 +209,15 @@ static void free_sanitized_envp(char **envp, char *owned_preload)
 {
   free(owned_preload);
   free(envp);
+}
+
+static void warn_sanitize_env_oom(void)
+{
+  const char msg[] =
+    "chalk: warning: failed to allocate sanitized environment for Podman; "
+    "falling back to inherited environment\n";
+  ssize_t ignored = write(STDERR_FILENO, msg, sizeof msg - 1);
+  (void)ignored;
 }
 
 static char **build_sanitized_envp(char **owned_preload_out)
@@ -232,8 +243,14 @@ static char **build_sanitized_envp(char **owned_preload_out)
       continue;
     }
     if (strncmp(*p, "LD_PRELOAD=", 11) == 0) {
-      char *filtered = filter_ld_preload_entry(*p + 11);
+      char *filtered = NULL;
+      if (filter_ld_preload_entry(*p + 11, &filtered) != 0) {
+        free_sanitized_envp(envp, *owned_preload_out);
+        *owned_preload_out = NULL;
+        return NULL;
+      }
       if (filtered != NULL) {
+        free(*owned_preload_out);
         *owned_preload_out = filtered;
         envp[out_idx++] = filtered;
       }
@@ -250,6 +267,9 @@ int chalk_podman_exec_replacing_self(const char *exe, char *const argv[])
   char *owned_preload = NULL;
   char **envp = build_sanitized_envp(&owned_preload);
 
+  if (envp == NULL && environ != NULL) {
+    warn_sanitize_env_oom();
+  }
   restore_original_process_state();
   execve(exe, argv, envp != NULL ? envp : environ);
   free_sanitized_envp(envp, owned_preload);
@@ -377,6 +397,9 @@ int chalk_podman_run_attached_timed(const char *exe, char *const argv[],
   g_forwarded = 0;
 
   child_envp = build_sanitized_envp(&owned_preload);
+  if (child_envp == NULL && environ != NULL) {
+    warn_sanitize_env_oom();
+  }
 
   if (pipe(errpipe) != 0) {
     free_sanitized_envp(child_envp, owned_preload);

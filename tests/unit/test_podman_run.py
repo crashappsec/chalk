@@ -461,6 +461,54 @@ class TestPodmanRun(unittest.TestCase):
         self.assertIn("LD_PRELOAD=<unset>\n", proc.stdout)
         self.assertIn("KEEP_ME=clean\n", proc.stdout)
 
+    def test_only_strips_exact_co_monitor_basename(self):
+        env = dict(os.environ)
+        env.pop("CURIOSITY_ROOT", None)
+        env.pop("CURIOSITY_SOCKET_NAME", None)
+        unrelated = (
+            "/opt/taco-monitor/x.so:/usr/lib/libdeco-monitor.so:"
+            "/mnt/co-monitor/helper.so"
+        )
+        env["LD_PRELOAD"] = unrelated
+        env["KEEP_ME"] = "basename"
+        proc = subprocess.run(
+            [str(self.probe), "runner-curiosity-attached"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("PRESENT=0\n", proc.stdout)
+        self.assertIn(f"LD_PRELOAD={unrelated}\n", proc.stdout)
+
+        env["LD_PRELOAD"] = f"{unrelated}:co-monitor"
+        proc_bare = subprocess.run(
+            [str(self.probe), "runner-curiosity-attached"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("PRESENT=1\n", proc_bare.stdout)
+        self.assertIn(f"LD_PRELOAD={unrelated}\n", proc_bare.stdout)
+
+    def test_does_not_split_ld_preload_on_tab(self):
+        env = dict(os.environ)
+        env.pop("CURIOSITY_ROOT", None)
+        env.pop("CURIOSITY_SOCKET_NAME", None)
+        tab_path = "/opt/tab\tdir/libfoo.so"
+        env["LD_PRELOAD"] = tab_path
+        env["KEEP_ME"] = "tab"
+        proc = subprocess.run(
+            [str(self.probe), "runner-curiosity-attached"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("PRESENT=0\n", proc.stdout)
+        self.assertIn(f"LD_PRELOAD={tab_path}\n", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

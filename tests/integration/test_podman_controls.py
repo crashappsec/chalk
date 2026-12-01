@@ -132,6 +132,7 @@ def invoke(
     native_status=None,
     instrumented_status=None,
     launch_fault=None,
+    extra_env=None,
 ):
     case_root = root / name
     home = case_root / "home"
@@ -188,6 +189,12 @@ def invoke(
     if launch_fault:
         env["STAGE_LAUNCH_FAULT"] = launch_fault
         env["STAGE_LAUNCH_LEDGER"] = str(launch_ledger)
+    if extra_env:
+        for key, value in extra_env.items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = value
     if wrapper:
         env["PATH"] = str(wrapper.parent) + os.pathsep + env["PATH"]
         command = [str(wrapper)]
@@ -347,6 +354,128 @@ with tempfile.TemporaryDirectory(prefix="podman-controls-") as temp:
     fake.chmod(0o755)
     calls = root / "calls.jsonl"
     check_build_retries(root, fake_dir, calls)
+
+    # Curiosity active at runtime under GITHUB_ACTIONS=true: emits operational
+    # notice + ::warning:: and records a warning in _OP_ERRORS on the report.
+    curiosity_notice = (
+        "Curiosity not supported on Podman; "
+        "ignoring Curiosity configuration for this Podman command."
+    )
+    active_gha = invoke(
+        root,
+        fake_dir,
+        calls,
+        "curiosity-active-gha",
+        'FROM scratch\nENTRYPOINT ["/bin/true"]\n',
+        config_text='chalk_log_level = "warn"\n',
+        extra_env={
+            "CURIOSITY_SOCKET_NAME": "/tmp/curiosity-test.sock",
+            "GITHUB_ACTIONS": "true",
+        },
+    )
+    assert_instrumented(active_gha)
+    assert f"chalk: {curiosity_notice}" in active_gha["result"].stderr, active_gha
+    assert f"::warning::{curiosity_notice}" in active_gha["result"].stderr, active_gha
+    active_gha_reports = json.loads(active_gha["report"])
+    assert any(
+        curiosity_notice in err
+        for report in active_gha_reports
+        for err in (report.get("_OP_ERRORS") or [])
+    ), active_gha_reports
+    evidence.append({"case": active_gha["name"], "curiosity_reported": True})
+
+    # Curiosity active at runtime outside GitHub Actions: no ::warning:: line,
+    # still records the warning in _OP_ERRORS.
+    active_local = invoke(
+        root,
+        fake_dir,
+        calls,
+        "curiosity-active-local",
+        'FROM scratch\nENTRYPOINT ["/bin/true"]\n',
+        config_text='chalk_log_level = "warn"\n',
+        extra_env={
+            "CURIOSITY_SOCKET_NAME": "/tmp/curiosity-test.sock",
+            "GITHUB_ACTIONS": None,
+        },
+    )
+    assert_instrumented(active_local)
+    assert f"chalk: {curiosity_notice}" in active_local["result"].stderr, active_local
+    assert "::warning::" not in active_local["result"].stderr, active_local
+    active_local_reports = json.loads(active_local["report"])
+    assert any(
+        curiosity_notice in err
+        for report in active_local_reports
+        for err in (report.get("_OP_ERRORS") or [])
+    ), active_local_reports
+    evidence.append({"case": active_local["name"], "gha_warning": False})
+
+    # Config-only Curiosity (not active on the runner) using a non-hardcoded
+    # custom report template: logs at info, does not emit ::warning:: or _OP_ERRORS.
+    config_only = invoke(
+        root,
+        fake_dir,
+        calls,
+        "curiosity-config-only",
+        'FROM scratch\nENTRYPOINT ["/bin/true"]\n',
+        config_text=(
+            'chalk_log_level = "warn"\n'
+            "func dummy_build_observables(contexts) {\n"
+            '  return ""\n'
+            "}\n"
+            "keyspec _X_BUILD_OBSERVABLES {\n"
+            "  kind: RunTimeHost\n"
+            "  type: string\n"
+            "  callback: func dummy_build_observables\n"
+            "}\n"
+            "report_template custom_curiosity {\n"
+            "  key._X_BUILD_OBSERVABLES.use = true\n"
+            "}\n"
+            'outconf.env.report_template = "custom_curiosity"\n'
+        ),
+        extra_flags=("--log-level=info",),
+        extra_env={
+            "LD_PRELOAD": None,
+            "CURIOSITY_ROOT": None,
+            "CURIOSITY_SOCKET_NAME": None,
+            "GITHUB_ACTIONS": "true",
+        },
+    )
+    assert_instrumented(config_only)
+    assert "::warning::" not in config_only["result"].stderr, config_only
+    assert f"podman: {curiosity_notice}" in config_only["result"].stderr, config_only
+    config_only_reports = json.loads(config_only["report"])
+    assert not any(
+        curiosity_notice in err
+        for report in config_only_reports
+        for err in (report.get("_OP_ERRORS") or [])
+    ), config_only_reports
+    evidence.append({"case": config_only["name"], "config_only_quiet": True})
+
+    # Non-build Podman command with active Curiosity also emits the notice
+    # because C execve stripping applies to every wrapped Podman invocation.
+    passthrough_curiosity = invoke(
+        root,
+        fake_dir,
+        calls,
+        "curiosity-passthrough-ps",
+        'FROM scratch\nENTRYPOINT ["/bin/true"]\n',
+        build_argv=["ps", "--all"],
+        native_status=0,
+        extra_env={
+            "CURIOSITY_SOCKET_NAME": "/tmp/curiosity-test.sock",
+            "GITHUB_ACTIONS": "true",
+        },
+    )
+    assert passthrough_curiosity["result"].returncode == 0, passthrough_curiosity
+    assert (
+        f"chalk: {curiosity_notice}" in passthrough_curiosity["result"].stderr
+    ), passthrough_curiosity
+    assert (
+        f"::warning::{curiosity_notice}" in passthrough_curiosity["result"].stderr
+    ), passthrough_curiosity
+    evidence.append(
+        {"case": passthrough_curiosity["name"], "passthrough_notified": True}
+    )
 
     default_case = invoke(
         root,

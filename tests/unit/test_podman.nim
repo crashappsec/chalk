@@ -1490,3 +1490,10 @@ block curiosityIgnoredNoticeMentionsPodman:
   let notice = formatPodmanCuriosityIgnoredNotice()
   doAssert "Curiosity not supported on Podman" in notice,
     "expected Curiosity notice to state Podman is unsupported, got: " & notice
+  let localLines = formatPodmanCuriosityNoticeLines(githubActions = false)
+  assertEq(len(localLines), 1)
+  assertEq(localLines[0], notice)
+  let ghaLines = formatPodmanCuriosityNoticeLines(githubActions = true)
+  assertEq(len(ghaLines), 2)
+  assertEq(ghaLines[0], notice)
+  assertEq(ghaLines[1], "::warning::" & PodmanCuriosityNoticeText)
