@@ -224,6 +224,7 @@ static char **build_sanitized_envp(char **owned_preload_out)
 {
   size_t count = 0;
   size_t out_idx = 0;
+  int seen_preload = 0;
   char **envp;
   char **p;
 
@@ -244,13 +245,16 @@ static char **build_sanitized_envp(char **owned_preload_out)
     }
     if (strncmp(*p, "LD_PRELOAD=", 11) == 0) {
       char *filtered = NULL;
+      if (seen_preload) {
+        continue;
+      }
+      seen_preload = 1;
       if (filter_ld_preload_entry(*p + 11, &filtered) != 0) {
         free_sanitized_envp(envp, *owned_preload_out);
         *owned_preload_out = NULL;
         return NULL;
       }
       if (filtered != NULL) {
-        free(*owned_preload_out);
         *owned_preload_out = filtered;
         envp[out_idx++] = filtered;
       }

@@ -356,8 +356,9 @@ with tempfile.TemporaryDirectory(prefix="podman-controls-") as temp:
     calls = root / "calls.jsonl"
     check_build_retries(root, fake_dir, calls)
 
-    # Curiosity active at runtime under GITHUB_ACTIONS=true: emits operational
-    # notice + ::warning:: and records a warning in _OP_ERRORS on the report.
+    # Curiosity active at runtime under GITHUB_ACTIONS=true with the default
+    # chalk_log_level ("error"): emits operational notice + ::warning:: and
+    # still records the notice in _OP_ERRORS on the build report.
     curiosity_notice = (
         "Curiosity not supported on Podman; "
         "ignoring Curiosity configuration for this Podman command."
@@ -368,7 +369,6 @@ with tempfile.TemporaryDirectory(prefix="podman-controls-") as temp:
         calls,
         "curiosity-active-gha",
         'FROM scratch\nENTRYPOINT ["/bin/true"]\n',
-        config_text='chalk_log_level = "warn"\n',
         extra_env={
             "CURIOSITY_SOCKET_NAME": "/tmp/curiosity-test.sock",
             "GITHUB_ACTIONS": "true",
@@ -378,15 +378,17 @@ with tempfile.TemporaryDirectory(prefix="podman-controls-") as temp:
     assert f"chalk: {curiosity_notice}" in active_gha["result"].stderr, active_gha
     assert f"::warning::{curiosity_notice}" in active_gha["result"].stderr, active_gha
     active_gha_reports = json.loads(active_gha["report"])
-    assert any(
-        curiosity_notice in err
+    active_gha_matches = [
+        err
         for report in active_gha_reports
         for err in (report.get("_OP_ERRORS") or [])
-    ), active_gha_reports
+        if curiosity_notice in err
+    ]
+    assert len(active_gha_matches) == 1, active_gha_reports
     evidence.append({"case": active_gha["name"], "curiosity_reported": True})
 
-    # Curiosity active at runtime outside GitHub Actions: no ::warning:: line,
-    # still records the warning in _OP_ERRORS.
+    # Curiosity active at runtime outside GitHub Actions with chalk_log_level =
+    # "warn": no ::warning:: line, and exactly one _OP_ERRORS entry (no duplicate).
     active_local = invoke(
         root,
         fake_dir,
@@ -403,11 +405,13 @@ with tempfile.TemporaryDirectory(prefix="podman-controls-") as temp:
     assert f"chalk: {curiosity_notice}" in active_local["result"].stderr, active_local
     assert "::warning::" not in active_local["result"].stderr, active_local
     active_local_reports = json.loads(active_local["report"])
-    assert any(
-        curiosity_notice in err
+    active_local_matches = [
+        err
         for report in active_local_reports
         for err in (report.get("_OP_ERRORS") or [])
-    ), active_local_reports
+        if curiosity_notice in err
+    ]
+    assert len(active_local_matches) == 1, active_local_reports
     evidence.append({"case": active_local["name"], "gha_warning": False})
 
     # Config-only Curiosity (not active on the runner) using a non-hardcoded

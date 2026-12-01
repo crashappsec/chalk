@@ -220,7 +220,12 @@ proc maybeNotifyCuriosityIgnored(recordInReport: bool, notified: var bool) =
       emitPodmanCuriosityIgnoredNotice()
       notified = true
     if recordInReport:
-      warn("podman: " & PodmanCuriosityNoticeText)
+      let msg = "podman: " & PodmanCuriosityNoticeText
+      warn(msg)
+      # Record in _OP_ERRORS even under the default chalk_log_level ("error"),
+      # avoiding duplicates when chalkErrSink already captured the warn().
+      if msg notin systemErrors:
+        systemErrors.add(msg)
   elif recordInReport and curiosityConfigPresent():
     info("podman: " & PodmanCuriosityNoticeText)
 

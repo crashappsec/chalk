@@ -150,12 +150,20 @@ int main(int argc, char **argv)
     return exit_code;
   }
   if (argc == 2 && strcmp(argv[1], "child-dump-env") == 0) {
+    extern char **environ;
     const char *p = getenv("LD_PRELOAD");
     const char *r = getenv("CURIOSITY_ROOT");
     const char *s = getenv("CURIOSITY_SOCKET_NAME");
     const char *k = getenv("KEEP_ME");
-    printf("LD_PRELOAD=%s\nCURIOSITY_ROOT=%s\nCURIOSITY_SOCKET_NAME=%s\nKEEP_ME=%s\n",
-           p ? p : "<unset>", r ? r : "<unset>", s ? s : "<unset>", k ? k : "<unset>");
+    int preload_count = 0;
+    char **ep;
+    for (ep = environ; ep != NULL && *ep != NULL; ep++) {
+      if (strncmp(*ep, "LD_PRELOAD=", 11) == 0) {
+        preload_count++;
+      }
+    }
+    printf("LD_PRELOAD_COUNT=%d\nLD_PRELOAD=%s\nCURIOSITY_ROOT=%s\nCURIOSITY_SOCKET_NAME=%s\nKEEP_ME=%s\n",
+           preload_count, p ? p : "<unset>", r ? r : "<unset>", s ? s : "<unset>", k ? k : "<unset>");
     return 0;
   }
   if (argc == 2 && strcmp(argv[1], "runner-curiosity-attached") == 0) {
@@ -173,6 +181,18 @@ int main(int argc, char **argv)
     char *child[] = {argv[0], "child-dump-env", NULL};
     chalk_podman_exec_replacing_self(argv[0], child);
     return 87;
+  }
+  if (argc == 3 && strcmp(argv[1], "runner-curiosity-dup") == 0) {
+    char *next_argv[] = {argv[0], argv[2], NULL};
+    char *dup_env[] = {
+      "LD_PRELOAD=/usr/lib/libfoo.so:/mnt/curiosity-123/co-monitor",
+      "LD_PRELOAD=/usr/lib/libbar.so:/mnt/curiosity-456/co-monitor",
+      "CURIOSITY_SOCKET_NAME=/mnt/curiosity-123/hostd.sock",
+      "KEEP_ME=dup",
+      NULL
+    };
+    execve(argv[0], next_argv, dup_env);
+    return 88;
   }
   return 79;
 }
@@ -508,6 +528,22 @@ class TestPodmanRun(unittest.TestCase):
         )
         self.assertIn("PRESENT=0\n", proc.stdout)
         self.assertIn(f"LD_PRELOAD={tab_path}\n", proc.stdout)
+
+    def test_duplicate_ld_preload_entries_keep_only_first_sanitized(self):
+        for mode in ("runner-curiosity-attached", "runner-curiosity-exec"):
+            with self.subTest(mode=mode):
+                proc = subprocess.run(
+                    [str(self.probe), "runner-curiosity-dup", mode],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertIn("LD_PRELOAD_COUNT=1\n", proc.stdout)
+                self.assertIn("LD_PRELOAD=/usr/lib/libfoo.so\n", proc.stdout)
+                self.assertNotIn("co-monitor", proc.stdout)
+                self.assertNotIn("libbar.so", proc.stdout)
+                self.assertIn("CURIOSITY_SOCKET_NAME=<unset>\n", proc.stdout)
+                self.assertIn("KEEP_ME=dup\n", proc.stdout)
 
 
 if __name__ == "__main__":
