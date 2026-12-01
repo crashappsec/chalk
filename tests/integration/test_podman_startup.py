@@ -186,7 +186,7 @@ os.execv(os.environ['PODMAN_STARTUP_REAL'], [os.environ['PODMAN_STARTUP_REAL'], 
             entry = actual.get("Entrypoint") or []
             check(
                 name + " Chalk entrypoint",
-                entry[:3] == ["/chalk", "exec", "--heartbeat"],
+                entry[:2] == ["/chalk", "exec"] and "--heartbeat" not in entry,
             )
             expected_entry = native.get("Entrypoint") or []
             if name == "already-wrapped":

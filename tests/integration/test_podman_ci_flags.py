@@ -318,7 +318,10 @@ sys.exit(result.returncode)
         check("runtime user", (config.get("User") or "") == "1000")
         check("runtime cmd", (config.get("Cmd") or []) == ["runtime"])
         entry = config.get("Entrypoint") or []
-        check("chalk entrypoint", entry[:3] == ["/chalk", "exec", "--heartbeat"])
+        check(
+            "chalk entrypoint",
+            entry[:2] == ["/chalk", "exec"] and "--heartbeat" not in entry,
+        )
         run_default, _ = invoke([podman, "run", "--rm", "--network=none", latest])
         runtime_lines = run_default.stdout.splitlines()
         check(
@@ -486,7 +489,6 @@ sys.exit(result.returncode)
             == [
                 "/chalk",
                 "exec",
-                "--heartbeat",
                 "--exec-command-name",
                 "/bin/echo",
                 "--",
@@ -513,7 +515,6 @@ sys.exit(result.returncode)
             == [
                 "/chalk",
                 "exec",
-                "--heartbeat",
                 "--exec-command-name",
                 "/bin/echo",
                 "--",

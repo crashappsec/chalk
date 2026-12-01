@@ -204,29 +204,11 @@ proc addVirtualLabels(ctx: DockerInvocation, chalk: ChalkObj) =
 
 proc addLabels(ctx: DockerInvocation, chalk: ChalkObj) =
   trace("docker: adding labels to Dockerfile")
-  ctx.addedLabels = newOrderedTable[string, string]()
-  let labelOpt = attrGetOpt[TableRef[string, string]]("docker.custom_labels")
-  if labelOpt.isSome():
-    for k, v in labelOpt.get():
-      ctx.addedLabels[k] = v
-    ctx.addedInstructions.addLabelCmds(labelOpt.get())
-  let labelTemplName = attrGet[string]("docker.label_template")
-  if labelTemplName == "":
-    return
-  let
-    labelTemplate    = "mark_template." & labelTemplName
-    hostLabelsToAdd  = hostInfo.filterByTemplate(labelTemplate)
-    artLabelsToAdd   = chalk.collectedData.filterByTemplate(labelTemplate)
-  for k, v in hostLabelsToAdd:
-    ctx.addedLabels[k] = if v.kind == MkStr: unpack[string](v) else: v.boxToJson()
-  for k, v in artLabelsToAdd:
-    ctx.addedLabels[k] = if v.kind == MkStr: unpack[string](v) else: v.boxToJson()
-  var added: seq[string] = @[]
-  added.addLabelCmds(hostLabelsToAdd)
-  added.addLabelCmds(artLabelsToAdd)
-  if len(added) > 0:
-    trace("docker: added " & $(len(added)) & " labels")
-    ctx.addedInstructions &= added
+  let labels = collectLabelInstructions(chalk)
+  ctx.addedLabels = labels.addedLabels
+  if len(labels.instructions) > 0:
+    trace("docker: added " & $(len(labels.instructions)) & " labels")
+    ctx.addedInstructions &= labels.instructions
 
 proc addEnvVars(ctx: DockerInvocation, chalk: ChalkObj) =
   trace("docker: adding environment variables to Dockerfile")

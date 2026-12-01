@@ -945,7 +945,8 @@ os.execv(os.environ['PODMAN_PLATFORM_REAL'],
                     )
                 check(
                     case["name"] + " Chalk entrypoint",
-                    actual_entry[:3] == ["/chalk", "exec", "--heartbeat"],
+                    actual_entry[:2] == ["/chalk", "exec"]
+                    and "--heartbeat" not in actual_entry,
                 )
                 check(case["name"] + " has /chalk", copy_exists(wrapped_tag, "/chalk"))
                 check(

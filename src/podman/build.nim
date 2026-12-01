@@ -21,7 +21,7 @@ import ".."/[
   utils/exec,
   utils/json,
 ]
-import "../docker"/ids
+import "../docker"/[ids, util]
 import "./cmdline"
 import "./chalk_platform"
 import "./exec" as podman_exec
@@ -76,9 +76,9 @@ proc failOpenOriginal(exe: string, spec: podman_types.PodmanBuildSpec,
     emitPodmanRetryResult(NativeRetryResult(kind: nrExited, status: status))
   return reportAttemptFailure(spec, status)
 
-proc writeMark(spec: podman_types.PodmanBuildSpec,
-               ws: podman_types.PodmanWorkspace,
-               target: ChalkPlatform, baseChalk: ChalkObj): Option[ChalkObj] =
+proc preparePodmanChalk(spec: podman_types.PodmanBuildSpec,
+                        target: ChalkPlatform,
+                        baseChalk: ChalkObj): Option[ChalkObj] =
   let chalk = newChalk(
     name         = primaryTag(spec),
     resourceType = {ResourceImage},
@@ -100,7 +100,6 @@ proc writeMark(spec: podman_types.PodmanBuildSpec,
       dict.setIfNeeded("DOCKER_BASE_IMAGE_CHALK", baseChalk.extract)
       dict.setIfNeeded("DOCKER_BASE_IMAGE_METADATA_ID", baseChalk.extract.getOrDefault("METADATA_ID"))
   chalk.collectedData.setIfNeeded("DOCKER_FILE", spec.containerfileText)
-  chalk.collectedData.setIfNeeded("DOCKER_FILE_CHALKED", ws.derivedText)
   chalk.collectedData.setIfNeeded("DOCKERFILE_PATH", spec.resolvedContainerfile)
   chalk.collectedData.setIfNeeded("DOCKER_CONTEXT", spec.contextArg)
   chalk.collectedData.setIfNeeded("DOCKER_PLATFORM", $target)
@@ -112,11 +111,22 @@ proc writeMark(spec: podman_types.PodmanBuildSpec,
   redactCollectedArgs(spec)
   collectChalkTimeArtifactInfo(chalk)
   redactCollectedArgs(spec, chalk)
+  return some(chalk)
+
+proc finalizePodmanMark(spec: podman_types.PodmanBuildSpec,
+                        chalk: ChalkObj,
+                        ws: podman_types.PodmanWorkspace,
+                        addedLabels: OrderedTableRef[string, string]) =
+  # Serialize /chalk.json before adding post-wrap build-mutation fields so
+  # embedded metadata matches what collectChalkTimeArtifactInfo hashed/signed
+  # (mirroring Docker's collectBeforeBuild ordering in src/docker/build.nim).
   let mark = chalk.getChalkMarkAsStr()
   writeFile(ws.assetContext / "chalk.json", mark)
   discard chmodFilePermissions(ws.assetContext / "chalk.json", "0444")
   chalk.marked = true
-  return some(chalk)
+  chalk.collectedData.setIfNeeded("DOCKER_FILE_CHALKED", ws.derivedText)
+  chalk.collectedData.setIfNeeded("DOCKER_CHALK_ADDED_LABELS", addedLabels)
+  redactCollectedArgs(spec, chalk)
 
 proc finalizeImage(exe: string, spec: podman_types.PodmanBuildSpec,
                    ws: podman_types.PodmanWorkspace, chalk: ChalkObj,
@@ -353,12 +363,16 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
     return failOpenOriginal(exe, spec, pasCollectionInitialization)
   maybeNotifyCuriosityIgnored(recordInReport = true, notified = curiosityNotified)
 
-  let wsOpt = preparePodmanBuild(spec, chalkPath)
-  if wsOpt.isNone():
-    return failOpenOriginal(exe, spec, pasWorkspacePreparation)
-  let ws = wsOpt.get()
-
-  var chalkOpt: Option[ChalkObj]
+  # Collect chalk-time metadata and derive LABEL instructions before
+  # preparePodmanBuild writes Containerfile.chalk so labels match Docker's
+  # template output. addToAllChalks only runs in finalizeImage, so a fail-open
+  # on workspace preparation does not leak a partial chalk into the fail report.
+  var
+    chalkOpt: Option[ChalkObj]
+    labels: tuple[
+      addedLabels: OrderedTableRef[string, string],
+      instructions: seq[string],
+    ]
   try:
     var baseChalk: ChalkObj
     if inspected.isSome():
@@ -369,12 +383,25 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
         baseChalk = scanned.get()
         baseChalk.collectedData["_OP_ARTIFACT_CONTEXT"] = pack("base")
         baseChalk.addToAllArtifacts()
-    chalkOpt = writeMark(spec, ws, resolved.target, baseChalk)
+    chalkOpt = preparePodmanChalk(spec, resolved.target, baseChalk)
+    if chalkOpt.isSome():
+      labels = collectLabelInstructions(chalkOpt.get())
   except:
     return failOpenOriginal(exe, spec, pasMarkCreation)
   if chalkOpt.isNone():
     return failOpenOriginal(exe, spec, pasMarkCreation)
   let chalk = chalkOpt.get()
+  spec.labelInstructions = labels.instructions
+
+  let wsOpt = preparePodmanBuild(spec, chalkPath)
+  if wsOpt.isNone():
+    return failOpenOriginal(exe, spec, pasWorkspacePreparation)
+  let ws = wsOpt.get()
+
+  try:
+    finalizePodmanMark(spec, chalk, ws, labels.addedLabels)
+  except:
+    return failOpenOriginal(exe, spec, pasMarkCreation)
   let workingDir = getCurrentDir()
   var snapshots: seq[podman_types.HostFileSnapshot]
   if isSubscribedKey("_IMAGE_SBOM") and hasNativeSbomDocument(spec.sbom):

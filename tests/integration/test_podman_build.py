@@ -261,7 +261,8 @@ os.execv(os.environ['PODMAN_TEST_REAL'], [os.environ['PODMAN_TEST_REAL'], *sys.a
                 ):
                     check(
                         mode + " Chalk entrypoint",
-                        entrypoint[:3] == ["/chalk", "exec", "--heartbeat"],
+                        entrypoint[:2] == ["/chalk", "exec"]
+                        and "--heartbeat" not in entrypoint,
                     )
                 else:
                     check(
