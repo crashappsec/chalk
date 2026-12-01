@@ -1269,6 +1269,13 @@ proc main() =
       let derived = spliceWs.get().derivedText
       doAssert derived.startsWith("FROM scratch AS chosen\r\nCMD [\"chosen\"]\r\n")
       doAssert "LABEL " notin derived
+      doAssert derived.endsWith("FROM scratch AS other\r\n")
+      doAssert "COPY --from=" in derived
+      doAssert derived.find("COPY --from=") < derived.find("FROM scratch AS other")
+      let prefix = spliceText[0 ..< spliceParsed.config.get().injectAt.get()]
+      let suffix = spliceText[spliceParsed.config.get().injectAt.get() .. ^1]
+      assertEq(derived[0 ..< len(prefix)], prefix)
+      assertEq(derived[len(derived) - len(suffix) .. ^1], suffix)
 
       let labeledWs = preparePodmanBuild(PodmanBuildSpec(
         containerfileText: spliceText,
@@ -1291,13 +1298,6 @@ proc main() =
       doAssert "LABEL run.crashoverride.branch=\"main\"\n" in labeledDerived
       doAssert labeledDerived.find("LABEL run.crashoverride.team=\"platform\"") <
         labeledDerived.find("FROM scratch AS other")
-      doAssert derived.endsWith("FROM scratch AS other\r\n")
-      doAssert "COPY --from=" in derived
-      doAssert derived.find("COPY --from=") < derived.find("FROM scratch AS other")
-      let prefix = spliceText[0 ..< spliceParsed.config.get().injectAt.get()]
-      let suffix = spliceText[spliceParsed.config.get().injectAt.get() .. ^1]
-      assertEq(derived[0 ..< len(prefix)], prefix)
-      assertEq(derived[len(derived) - len(suffix) .. ^1], suffix)
     finally:
       if tmpExisted:
         putEnv("TMPDIR", tmpValue)

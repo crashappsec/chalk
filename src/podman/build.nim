@@ -76,33 +76,6 @@ proc failOpenOriginal(exe: string, spec: podman_types.PodmanBuildSpec,
     emitPodmanRetryResult(NativeRetryResult(kind: nrExited, status: status))
   return reportAttemptFailure(spec, status)
 
-proc collectPodmanLabels(chalk: ChalkObj): tuple[
-    addedLabels: OrderedTableRef[string, string],
-    instructions: seq[string],
-  ] =
-  result.addedLabels = newOrderedTable[string, string]()
-  result.instructions = @[]
-  if con4mRuntime == nil:
-    return
-  let labelOpt = attrGetOpt[TableRef[string, string]]("docker.custom_labels")
-  if labelOpt.isSome():
-    for k, v in labelOpt.get():
-      result.addedLabels[k] = v
-    result.instructions.addLabelCmds(labelOpt.get())
-  let labelTemplName = attrGet[string]("docker.label_template")
-  if labelTemplName == "":
-    return
-  let
-    labelTemplate   = "mark_template." & labelTemplName
-    hostLabelsToAdd = hostInfo.filterByTemplate(labelTemplate)
-    artLabelsToAdd  = chalk.collectedData.filterByTemplate(labelTemplate)
-  for k, v in hostLabelsToAdd:
-    result.addedLabels[k] = if v.kind == MkStr: unpack[string](v) else: v.boxToJson()
-  for k, v in artLabelsToAdd:
-    result.addedLabels[k] = if v.kind == MkStr: unpack[string](v) else: v.boxToJson()
-  result.instructions.addLabelCmds(hostLabelsToAdd)
-  result.instructions.addLabelCmds(artLabelsToAdd)
-
 proc preparePodmanChalk(spec: podman_types.PodmanBuildSpec,
                         target: ChalkPlatform,
                         baseChalk: ChalkObj): Option[ChalkObj] =
@@ -144,8 +117,7 @@ proc finalizePodmanMark(chalk: ChalkObj,
                         ws: podman_types.PodmanWorkspace,
                         addedLabels: OrderedTableRef[string, string]) =
   chalk.collectedData.setIfNeeded("DOCKER_FILE_CHALKED", ws.derivedText)
-  if addedLabels != nil and len(addedLabels) > 0:
-    chalk.collectedData.setIfNeeded("DOCKER_CHALK_ADDED_LABELS", addedLabels)
+  chalk.collectedData.setIfNeeded("DOCKER_CHALK_ADDED_LABELS", addedLabels)
   let mark = chalk.getChalkMarkAsStr()
   writeFile(ws.assetContext / "chalk.json", mark)
   discard chmodFilePermissions(ws.assetContext / "chalk.json", "0444")
@@ -325,6 +297,10 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
   except:
     return failOpenOriginal(exe, spec, pasCollectionInitialization)
 
+  # Collect chalk-time metadata and derive LABEL instructions before
+  # preparePodmanBuild writes Containerfile.chalk so labels match Docker's
+  # template output. addToAllChalks only runs in finalizeImage, so a fail-open
+  # on workspace preparation does not leak a partial chalk into the fail report.
   var
     chalkOpt: Option[ChalkObj]
     labels: tuple[
@@ -343,7 +319,7 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
         baseChalk.addToAllArtifacts()
     chalkOpt = preparePodmanChalk(spec, resolved.target, baseChalk)
     if chalkOpt.isSome():
-      labels = collectPodmanLabels(chalkOpt.get())
+      labels = collectLabelInstructions(chalkOpt.get())
   except:
     return failOpenOriginal(exe, spec, pasMarkCreation)
   if chalkOpt.isNone():
