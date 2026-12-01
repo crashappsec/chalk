@@ -453,6 +453,59 @@ with tempfile.TemporaryDirectory(prefix="podman-controls-") as temp:
     ), config_only_reports
     evidence.append({"case": config_only["name"], "config_only_quiet": True})
 
+    # Config-only Curiosity wired through an enabled custom_report section
+    # (matching Crash Override profiles) is also detected and logged at info
+    # without emitting ::warning:: or _OP_ERRORS.
+    config_only_custom = invoke(
+        root,
+        fake_dir,
+        calls,
+        "curiosity-config-only-custom-report",
+        'FROM scratch\nENTRYPOINT ["/bin/true"]\n',
+        config_text=(
+            'chalk_log_level = "warn"\n'
+            'podman_log_level = "info"\n'
+            "func dummy_build_observables(contexts) {\n"
+            '  return ""\n'
+            "}\n"
+            "keyspec _X_BUILD_OBSERVABLES {\n"
+            "  kind: RunTimeHost\n"
+            "  type: string\n"
+            "  callback: func dummy_build_observables\n"
+            "}\n"
+            "report_template custom_curiosity_cr {\n"
+            "  key._X_BUILD_OBSERVABLES.use = true\n"
+            "}\n"
+            "custom_report co_like_curiosity {\n"
+            "  enabled: true\n"
+            '  report_template: "custom_curiosity_cr"\n'
+            '  sink_configs: ["controls_file"]\n'
+            '  use_when: ["env"]\n'
+            "}\n"
+        ),
+        log_level="info",
+        extra_env={
+            "LD_PRELOAD": None,
+            "CURIOSITY_ROOT": None,
+            "CURIOSITY_SOCKET_NAME": None,
+            "GITHUB_ACTIONS": "true",
+        },
+    )
+    assert_instrumented(config_only_custom)
+    assert "::warning::" not in config_only_custom["result"].stderr, config_only_custom
+    assert (
+        f"podman: {curiosity_notice}" in config_only_custom["result"].stderr
+    ), config_only_custom
+    config_only_custom_reports = json.loads(config_only_custom["report"])
+    assert not any(
+        curiosity_notice in err
+        for report in config_only_custom_reports
+        for err in (report.get("_OP_ERRORS") or [])
+    ), config_only_custom_reports
+    evidence.append(
+        {"case": config_only_custom["name"], "config_only_custom_report": True}
+    )
+
     # Non-build Podman command with active Curiosity also emits the notice
     # because C execve stripping applies to every wrapped Podman invocation.
     passthrough_curiosity = invoke(

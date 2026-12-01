@@ -196,6 +196,12 @@ proc curiosityConfigPresent*(): bool =
       return true
     if curiosityTemplateConfigured(getReportTemplate("outconf.env")):
       return true
+    for name in getChalkSubsections("custom_report"):
+      let report = "custom_report." & name
+      if not attrGetOpt[bool](report & ".enabled").get(true):
+        continue
+      if curiosityTemplateConfigured(getReportTemplate(report)):
+        return true
   except:
     discard
   return false
@@ -287,6 +293,7 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
       beginAcceptedCollection(spec)
     except:
       discard
+    maybeNotifyCuriosityIgnored(recordInReport = true, notified = curiosityNotified)
     let status =
       if info.child.kind == podman_types.ceExited: some(info.child.exitCode)
       else: none(int)
