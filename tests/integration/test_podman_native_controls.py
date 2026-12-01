@@ -331,7 +331,10 @@ try:
             if not wrapped or name == "already-wrapped":
                 assert effective == original, (name, effective, original)
             else:
-                assert effective[:3] == ["/chalk", "exec", "--heartbeat"], name
+                assert (
+                    effective[:2] == ["/chalk", "exec"]
+                    and "--heartbeat" not in effective
+                ), name
                 separator = effective.index("--")
                 application = effective[separator + 1 :]
                 if "--exec-command-name" in effective[:separator]:

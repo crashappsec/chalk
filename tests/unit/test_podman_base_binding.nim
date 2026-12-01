@@ -188,7 +188,7 @@ proc chalkBlock(contextName: string): string =
     " [\"/__" & contextName & "/chalk\", \"__.podman_reserved_paths\"]\n" &
     "COPY --from=" & contextName & " --chmod=0755 chalk /chalk\n" &
     "COPY --from=" & contextName & " --chmod=0444 chalk.json /chalk.json\n" &
-    "ENTRYPOINT [\"/chalk\",\"exec\",\"--heartbeat\",\"--\"]\n"
+    "ENTRYPOINT [\"/chalk\",\"exec\",\"--\"]\n"
 
 proc derive(text: string,
             target = "",
