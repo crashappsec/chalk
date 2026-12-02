@@ -7,6 +7,7 @@
 
 import std/[
   options,
+  os,
   strutils,
 ]
 import "../docker"/dockerfile
@@ -252,6 +253,21 @@ proc formatPodmanVirtualBuildNotice*(): string =
 
 proc emitPodmanVirtualBuildNotice*() =
   writeOperationalNotice(formatPodmanVirtualBuildNotice())
+
+const PodmanCuriosityNoticeText* =
+  "Curiosity not supported on Podman; ignoring Curiosity configuration for this Podman command."
+
+proc formatPodmanCuriosityIgnoredNotice*(): string =
+  return "chalk: " & PodmanCuriosityNoticeText
+
+proc formatPodmanCuriosityNoticeLines*(githubActions: bool): seq[string] =
+  result = @[formatPodmanCuriosityIgnoredNotice()]
+  if githubActions:
+    result.add("::warning::" & PodmanCuriosityNoticeText)
+
+proc emitPodmanCuriosityIgnoredNotice*() =
+  for line in formatPodmanCuriosityNoticeLines(getEnv("GITHUB_ACTIONS") == "true"):
+    writeOperationalNotice(line)
 
 proc formatPodmanRetryStart*(step: PodmanAttemptStep,
                              status: Option[int] = none(int)): string =

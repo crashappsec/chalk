@@ -186,6 +186,59 @@ proc virtualChalkEnabled(): bool =
     return false
   return attrGetOpt[bool]("virtual_chalk").get(false)
 
+proc curiosityTemplateConfigured(templateRef: string): bool =
+  if templateRef == "" or templateRef == "report_template.null":
+    return false
+  try:
+    if attrGetOpt[bool](templateRef & ".key._X_BUILD_OBSERVABLES.use").get(false):
+      return true
+    if attrGetOpt[bool](templateRef & ".key._X_CURIOSITY_LOGS.use").get(false):
+      return true
+  except:
+    discard
+  return false
+
+proc curiosityConfigPresent*(): bool =
+  if con4mRuntime == nil:
+    return false
+  try:
+    if curiosityTemplateConfigured(getReportTemplate()):
+      return true
+    if curiosityTemplateConfigured(getReportTemplate("outconf.env")):
+      return true
+    for name in getChalkSubsections("custom_report"):
+      let report = "custom_report." & name
+      if not attrGetOpt[bool](report & ".enabled").get(true):
+        continue
+      if curiosityTemplateConfigured(getReportTemplate(report)):
+        return true
+  except:
+    discard
+  return false
+
+proc curiosityActiveInEnv*(): bool =
+  return curiosityPreloadPresent() or
+         getEnv("CURIOSITY_ROOT") != "" or
+         getEnv("CURIOSITY_SOCKET_NAME") != ""
+
+proc curiosityConfiguredOrActive*(): bool =
+  return curiosityActiveInEnv() or curiosityConfigPresent()
+
+proc maybeNotifyCuriosityIgnored(recordInReport: bool, notified: var bool) =
+  if curiosityActiveInEnv():
+    if not notified:
+      emitPodmanCuriosityIgnoredNotice()
+      notified = true
+    if recordInReport:
+      let msg = "podman: " & PodmanCuriosityNoticeText
+      warn(msg)
+      # Record in _OP_ERRORS even under the default chalk_log_level ("error"),
+      # avoiding duplicates when chalkErrSink already captured the warn().
+      if msg notin systemErrors:
+        systemErrors.add(msg)
+  elif recordInReport and curiosityConfigPresent():
+    info("podman: " & PodmanCuriosityNoticeText)
+
 proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
   let route = classifyPodmanArgs(args)
   if exe == "":
@@ -207,6 +260,12 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
       ))
     return 127
 
+  var curiosityNotified = false
+  # C execve stripping applies to every wrapped Podman command (build, run,
+  # pull, push, passthrough) because rootless Podman networking (passt) can
+  # deadlock under co-monitor outside builds as well; emit the operational
+  # notice here so non-build commands never drop Curiosity silently.
+  maybeNotifyCuriosityIgnored(recordInReport = false, notified = curiosityNotified)
   let isBuild = route.kind == prInstrument or
                 (route.kind == prPassThrough and route.skip.isSome() and
                  route.skip.get().operation == poBuild)
@@ -249,6 +308,7 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
       beginAcceptedCollection(spec)
     except:
       discard
+    maybeNotifyCuriosityIgnored(recordInReport = true, notified = curiosityNotified)
     let status =
       if info.child.kind == podman_types.ceExited: some(info.child.exitCode)
       else: none(int)
@@ -301,6 +361,7 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
     beginAcceptedCollection(spec)
   except:
     return failOpenOriginal(exe, spec, pasCollectionInitialization)
+  maybeNotifyCuriosityIgnored(recordInReport = true, notified = curiosityNotified)
 
   # Collect chalk-time metadata and derive LABEL instructions before
   # preparePodmanBuild writes Containerfile.chalk so labels match Docker's

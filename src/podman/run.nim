@@ -29,6 +29,8 @@ when defined(posix):
       stdout_bytes: cstring
       stderr_bytes: cstring
 
+  proc chalk_podman_curiosity_preload_present(): cint
+    {.importc, cdecl, header: "podman/run.h".}
   proc chalk_podman_exec_replacing_self(exe: cstring, argv: cstringArray): cint
     {.importc, cdecl, header: "podman/run.h".}
   proc chalk_podman_run_attached(exe: cstring, argv: cstringArray, capture: cint,
@@ -42,6 +44,12 @@ when defined(posix):
     {.importc, cdecl, header: "podman/run.h".}
 
 var podmanExeLocation = ""
+
+proc curiosityPreloadPresent*(): bool =
+  when defined(posix):
+    return chalk_podman_curiosity_preload_present() != 0
+  else:
+    return false
 
 proc resolvePodmanExe*(): string =
   ## Locate the genuine podman binary to exec, skipping any candidate that is

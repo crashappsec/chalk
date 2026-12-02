@@ -149,6 +149,51 @@ int main(int argc, char **argv)
     chalk_podman_child_free(&result);
     return exit_code;
   }
+  if (argc == 2 && strcmp(argv[1], "child-dump-env") == 0) {
+    extern char **environ;
+    const char *p = getenv("LD_PRELOAD");
+    const char *r = getenv("CURIOSITY_ROOT");
+    const char *s = getenv("CURIOSITY_SOCKET_NAME");
+    const char *k = getenv("KEEP_ME");
+    int preload_count = 0;
+    char **ep;
+    for (ep = environ; ep != NULL && *ep != NULL; ep++) {
+      if (strncmp(*ep, "LD_PRELOAD=", 11) == 0) {
+        preload_count++;
+      }
+    }
+    printf("LD_PRELOAD_COUNT=%d\nLD_PRELOAD=%s\nCURIOSITY_ROOT=%s\nCURIOSITY_SOCKET_NAME=%s\nKEEP_ME=%s\n",
+           preload_count, p ? p : "<unset>", r ? r : "<unset>", s ? s : "<unset>", k ? k : "<unset>");
+    return 0;
+  }
+  if (argc == 2 && strcmp(argv[1], "runner-curiosity-attached") == 0) {
+    chalk_podman_child_t result;
+    char *child[] = {argv[0], "child-dump-env", NULL};
+    int present = chalk_podman_curiosity_preload_present();
+    if (chalk_podman_run_attached(argv[0], child, 1, &result) != 0) {
+      return 86;
+    }
+    printf("PRESENT=%d\n%s", present, result.stdout_bytes ? result.stdout_bytes : "");
+    chalk_podman_child_free(&result);
+    return 0;
+  }
+  if (argc == 2 && strcmp(argv[1], "runner-curiosity-exec") == 0) {
+    char *child[] = {argv[0], "child-dump-env", NULL};
+    chalk_podman_exec_replacing_self(argv[0], child);
+    return 87;
+  }
+  if (argc == 3 && strcmp(argv[1], "runner-curiosity-dup") == 0) {
+    char *next_argv[] = {argv[0], argv[2], NULL};
+    char *dup_env[] = {
+      "LD_PRELOAD=/usr/lib/libfoo.so:/mnt/curiosity-123/co-monitor",
+      "LD_PRELOAD=/usr/lib/libbar.so:/mnt/curiosity-456/co-monitor",
+      "CURIOSITY_SOCKET_NAME=/mnt/curiosity-123/hostd.sock",
+      "KEEP_ME=dup",
+      NULL
+    };
+    execve(argv[0], next_argv, dup_env);
+    return 88;
+  }
   return 79;
 }
 """
@@ -383,6 +428,122 @@ class TestPodmanRun(unittest.TestCase):
                             os.kill(pid, signal.SIGKILL)
                         except ProcessLookupError:
                             pass
+
+    def test_strips_curiosity_preload_and_socket_env_attached(self):
+        env = dict(os.environ)
+        env["LD_PRELOAD"] = "/mnt/curiosity-123/co-monitor"
+        env["CURIOSITY_ROOT"] = "/mnt/curiosity-123"
+        env["CURIOSITY_SOCKET_NAME"] = "/mnt/curiosity-123/hostd.sock"
+        env["KEEP_ME"] = "preserved"
+        proc = subprocess.run(
+            [str(self.probe), "runner-curiosity-attached"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("PRESENT=1\n", proc.stdout)
+        self.assertIn("LD_PRELOAD=<unset>\n", proc.stdout)
+        self.assertIn("CURIOSITY_ROOT=<unset>\n", proc.stdout)
+        self.assertIn("CURIOSITY_SOCKET_NAME=<unset>\n", proc.stdout)
+        self.assertIn("KEEP_ME=preserved\n", proc.stdout)
+
+    def test_preserves_unrelated_ld_preload_entries_when_stripping_co_monitor(self):
+        env = dict(os.environ)
+        env["LD_PRELOAD"] = (
+            "/usr/lib/libfoo.so:/mnt/curiosity-123/co-monitor /usr/lib/libbar.so"
+        )
+        env["KEEP_ME"] = "ok"
+        proc = subprocess.run(
+            [str(self.probe), "runner-curiosity-exec"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("LD_PRELOAD=/usr/lib/libfoo.so:/usr/lib/libbar.so\n", proc.stdout)
+        self.assertIn("KEEP_ME=ok\n", proc.stdout)
+
+    def test_curiosity_probe_false_without_co_monitor(self):
+        env = dict(os.environ)
+        env.pop("LD_PRELOAD", None)
+        env.pop("CURIOSITY_ROOT", None)
+        env.pop("CURIOSITY_SOCKET_NAME", None)
+        env["KEEP_ME"] = "clean"
+        proc = subprocess.run(
+            [str(self.probe), "runner-curiosity-attached"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("PRESENT=0\n", proc.stdout)
+        self.assertIn("LD_PRELOAD=<unset>\n", proc.stdout)
+        self.assertIn("KEEP_ME=clean\n", proc.stdout)
+
+    def test_only_strips_exact_co_monitor_basename(self):
+        env = dict(os.environ)
+        env.pop("CURIOSITY_ROOT", None)
+        env.pop("CURIOSITY_SOCKET_NAME", None)
+        unrelated = (
+            "/opt/taco-monitor/x.so:/usr/lib/libdeco-monitor.so:"
+            "/mnt/co-monitor/helper.so"
+        )
+        env["LD_PRELOAD"] = unrelated
+        env["KEEP_ME"] = "basename"
+        proc = subprocess.run(
+            [str(self.probe), "runner-curiosity-attached"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("PRESENT=0\n", proc.stdout)
+        self.assertIn(f"LD_PRELOAD={unrelated}\n", proc.stdout)
+
+        env["LD_PRELOAD"] = f"{unrelated}:co-monitor"
+        proc_bare = subprocess.run(
+            [str(self.probe), "runner-curiosity-attached"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("PRESENT=1\n", proc_bare.stdout)
+        self.assertIn(f"LD_PRELOAD={unrelated}\n", proc_bare.stdout)
+
+    def test_does_not_split_ld_preload_on_tab(self):
+        env = dict(os.environ)
+        env.pop("CURIOSITY_ROOT", None)
+        env.pop("CURIOSITY_SOCKET_NAME", None)
+        tab_path = "/opt/tab\tdir/libfoo.so"
+        env["LD_PRELOAD"] = tab_path
+        env["KEEP_ME"] = "tab"
+        proc = subprocess.run(
+            [str(self.probe), "runner-curiosity-attached"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("PRESENT=0\n", proc.stdout)
+        self.assertIn(f"LD_PRELOAD={tab_path}\n", proc.stdout)
+
+    def test_duplicate_ld_preload_entries_keep_only_first_sanitized(self):
+        for mode in ("runner-curiosity-attached", "runner-curiosity-exec"):
+            with self.subTest(mode=mode):
+                proc = subprocess.run(
+                    [str(self.probe), "runner-curiosity-dup", mode],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertIn("LD_PRELOAD_COUNT=1\n", proc.stdout)
+                self.assertIn("LD_PRELOAD=/usr/lib/libfoo.so\n", proc.stdout)
+                self.assertNotIn("co-monitor", proc.stdout)
+                self.assertNotIn("libbar.so", proc.stdout)
+                self.assertIn("CURIOSITY_SOCKET_NAME=<unset>\n", proc.stdout)
+                self.assertIn("KEEP_ME=dup\n", proc.stdout)
 
 
 if __name__ == "__main__":

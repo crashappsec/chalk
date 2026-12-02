@@ -25,6 +25,7 @@ typedef struct {
 } chalk_podman_child_t;
 
 int chalk_podman_snapshot_process_state(void);
+int chalk_podman_curiosity_preload_present(void);
 int chalk_podman_exec_replacing_self(const char *exe, char *const argv[]);
 int chalk_podman_run_attached(const char *exe, char *const argv[], int capture,
                               chalk_podman_child_t *out);
