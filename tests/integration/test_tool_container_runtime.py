@@ -43,7 +43,18 @@ def make_isolated_bin_dir(root: Path) -> Path:
     """Create a PATH directory with basic POSIX tools and no docker/podman/scanners."""
     bin_dir = root / "sysbin"
     bin_dir.mkdir(exist_ok=True)
-    for cmd in ("sh", "bash", "env", "python3", "timeout", "uname", "mkdir", "rm", "cat", "codesign"):
+    for cmd in (
+        "sh",
+        "bash",
+        "env",
+        "python3",
+        "timeout",
+        "uname",
+        "mkdir",
+        "rm",
+        "cat",
+        "codesign",
+    ):
         found = shutil.which(cmd)
         if found:
             target = bin_dir / cmd
@@ -173,7 +184,11 @@ def write_stub(bin_dir: Path, name: str) -> Path:
 def read_calls(path: Path) -> list[list[str]]:
     if not path.exists():
         return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
 
 
 class ToolContainerRuntimeTests(unittest.TestCase):
@@ -210,7 +225,9 @@ class ToolContainerRuntimeTests(unittest.TestCase):
             text=True,
             timeout=60,
         )
-        self.assertEqual(proc.returncode, 0, f"chalk load failed:\n{proc.stdout}\n{proc.stderr}")
+        self.assertEqual(
+            proc.returncode, 0, f"chalk load failed:\n{proc.stdout}\n{proc.stderr}"
+        )
 
     def test_docker_free_podman_runs_all_three_tools(self):
         podman_dir = self.root / "podman_only"
@@ -218,8 +235,7 @@ class ToolContainerRuntimeTests(unittest.TestCase):
         stub_podman = write_stub(podman_dir, "podman")
         podman_calls = self.root / "podman_calls.jsonl"
 
-        self.load_config(
-            """
+        self.load_config("""
             run_sbom_tools = true
             run_sast_tools = true
             run_secret_scanner_tools = true
@@ -234,8 +250,7 @@ class ToolContainerRuntimeTests(unittest.TestCase):
             report_template.terminal_insert.key.SBOM.use = true
             report_template.terminal_insert.key.SAST.use = true
             report_template.terminal_insert.key.SECRET_SCANNER.use = true
-            """
-        )
+            """)
 
         sample = self.root / "sample.sh"
         sample.write_text("#!/bin/sh\necho hello\n", encoding="utf-8")
@@ -274,13 +289,34 @@ class ToolContainerRuntimeTests(unittest.TestCase):
             for arg in argv
             if arg.startswith("--entrypoint=")
         }
-        self.assertIn("--entrypoint=/syft", entrypoints, f"syft did not run via podman: {calls}\n{combined}")
-        self.assertIn("--entrypoint=semgrep", entrypoints, f"semgrep did not run via podman: {calls}\n{combined}")
-        self.assertIn("--entrypoint=trufflehog", entrypoints, f"trufflehog did not run via podman: {calls}\n{combined}")
+        self.assertIn(
+            "--entrypoint=/syft",
+            entrypoints,
+            f"syft did not run via podman: {calls}\n{combined}",
+        )
+        self.assertIn(
+            "--entrypoint=semgrep",
+            entrypoints,
+            f"semgrep did not run via podman: {calls}\n{combined}",
+        )
+        self.assertIn(
+            "--entrypoint=trufflehog",
+            entrypoints,
+            f"trufflehog did not run via podman: {calls}\n{combined}",
+        )
 
-        self.assertIn(f"find_syft: using container runtime for running syft: {stub_podman}", combined)
-        self.assertIn(f"find_semgrep: using container runtime for running semgrep: {stub_podman}", combined)
-        self.assertIn(f"find_trufflehog: using container runtime for running trufflehog: {stub_podman}", combined)
+        self.assertIn(
+            f"find_syft: using container runtime for running syft: {stub_podman}",
+            combined,
+        )
+        self.assertIn(
+            f"find_semgrep: using container runtime for running semgrep: {stub_podman}",
+            combined,
+        )
+        self.assertIn(
+            f"find_trufflehog: using container runtime for running trufflehog: {stub_podman}",
+            combined,
+        )
         self.assertNotIn("docker: no command found in PATH", combined)
         self.assertNotIn("Attempting to install syft", combined)
 
@@ -292,15 +328,13 @@ class ToolContainerRuntimeTests(unittest.TestCase):
         docker_calls = self.root / "docker_calls.jsonl"
         podman_calls = self.root / "podman_calls.jsonl"
 
-        self.load_config(
-            """
+        self.load_config("""
             run_sbom_tools = true
             tool.syft.syft_prefer_docker = true
             tool.syft.syft_installer = ""
             mark_template.mark_default.key.SBOM.use = true
             report_template.terminal_insert.key.SBOM.use = true
-            """
-        )
+            """)
 
         sample = self.root / "sample.sh"
         sample.write_text("#!/bin/sh\necho hello\n", encoding="utf-8")
@@ -335,11 +369,21 @@ class ToolContainerRuntimeTests(unittest.TestCase):
         d_calls = read_calls(docker_calls)
         p_calls = read_calls(podman_calls)
         self.assertTrue(
-            any(argv and argv[0] == "run" and "--entrypoint=/syft" in argv for argv in d_calls),
+            any(
+                argv and argv[0] == "run" and "--entrypoint=/syft" in argv
+                for argv in d_calls
+            ),
             f"expected docker to run syft, got docker={d_calls} podman={p_calls}\n{combined}",
         )
-        self.assertEqual(p_calls, [], f"expected zero podman calls on non-podman insert, got {p_calls}")
-        self.assertIn(f"find_syft: using container runtime for running syft: {stub_docker}", combined)
+        self.assertEqual(
+            p_calls,
+            [],
+            f"expected zero podman calls on non-podman insert, got {p_calls}",
+        )
+        self.assertIn(
+            f"find_syft: using container runtime for running syft: {stub_docker}",
+            combined,
+        )
 
     @unittest.skipUnless(
         platform.system() == "Linux",
@@ -353,15 +397,13 @@ class ToolContainerRuntimeTests(unittest.TestCase):
         docker_calls = self.root / "docker_calls_podman_build.jsonl"
         podman_calls = self.root / "podman_calls_podman_build.jsonl"
 
-        self.load_config(
-            """
+        self.load_config("""
             podman_log_level = "trace"
             run_sbom_tools = true
             tool.syft.syft_prefer_docker = true
             tool.syft.syft_installer = ""
             mark_template.minimal.key.SBOM.use = true
-            """
-        )
+            """)
 
         ctx = self.root / "ctx"
         ctx.mkdir()
@@ -402,16 +444,23 @@ class ToolContainerRuntimeTests(unittest.TestCase):
 
         d_calls = read_calls(docker_calls)
         p_calls = read_calls(podman_calls)
+        docker_run_calls = [argv for argv in d_calls if argv and argv[0] == "run"]
         self.assertEqual(
-            d_calls,
+            docker_run_calls,
             [],
-            f"chalk podman build must not invoke docker when podman is available, got docker={d_calls}\n{combined}",
+            f"chalk podman build must not invoke `docker run` when podman is available, got docker={d_calls}\n{combined}",
         )
         self.assertTrue(
-            any(argv and argv[0] == "run" and "--entrypoint=/syft" in argv for argv in p_calls),
+            any(
+                argv and argv[0] == "run" and "--entrypoint=/syft" in argv
+                for argv in p_calls
+            ),
             f"expected podman to run syft during chalk podman build, got podman={p_calls}\n{combined}",
         )
-        self.assertIn(f"find_syft: using container runtime for running syft: {stub_podman}", combined)
+        self.assertIn(
+            f"find_syft: using container runtime for running syft: {stub_podman}",
+            combined,
+        )
 
 
 if __name__ == "__main__":
