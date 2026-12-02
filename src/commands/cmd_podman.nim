@@ -12,9 +12,11 @@ import ".."/[
 ]
 import "../podman"/[
   build,
+  run,
 ]
 
 proc runCmdPodman*(args: seq[string]) {.noreturn.} =
+  setPodmanMode(true)
   if getChalkScope().contents["log_level"].get(Attribute).override.isNone():
     setLogLevel(attrGet[string]("podman_log_level"))
   let exitCode = runPodman(args)

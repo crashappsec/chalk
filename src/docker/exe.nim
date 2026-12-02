@@ -22,13 +22,14 @@ import "."/[
 
 var
   dockerExeLocation   = ""
+  warnedMissingDocker = false
   dockerClientVersion = parseVersion("0")
   dockerServerVersion = parseVersion("0")
   buildXVersion       = parseVersion("0")
   buildKitVersion     = parseVersion("0")
   frontendVersion     = none(Version)
 
-proc getDockerExeLocation*(): string =
+proc getDockerExeLocation*(silent = false): string =
   once:
     let
       dockerConfigPath = attrGetOpt[string]("docker_exe")
@@ -36,8 +37,9 @@ proc getDockerExeLocation*(): string =
                                      configPath      = dockerConfigPath,
                                      ignoreChalkExes = true)
     dockerExeLocation = dockerExeOpt.get("")
-    if dockerExeLocation == "":
-      warn("docker: no command found in PATH. `chalk docker` not available.")
+  if dockerExeLocation == "" and not silent and not warnedMissingDocker:
+    warnedMissingDocker = true
+    warn("docker: no command found in PATH. `chalk docker` not available.")
   return dockerExeLocation
 
 proc runDockerGetEverything*(args: seq[string],
