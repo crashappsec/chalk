@@ -69,7 +69,7 @@ if argv and argv[0] == "build":
 
 if argv[:2] == ["image", "inspect"]:
     print(json.dumps([{
-        "Id": "sha256:" + "a" * 64,
+        "Id": "a" * 64,
         "Digest": "sha256:" + "b" * 64,
         "RepoTags": ["local/app:1", "docker.io/library/alpine:3.20"],
         "RepoDigests": ["docker.io/library/alpine@sha256:" + "b" * 64],
@@ -580,7 +580,10 @@ def run_all() -> None:
             )
             assert res_mark["returncode"] == 0, res_mark
             builds = build_calls(res_mark)
-            assert len(builds) == 1 and "chalk_json" in builds[0], builds
+            assert len(builds) == 1 and "chalk_json" in builds[0], (
+                builds,
+                res_mark["stderr"],
+            )
             mark = builds[0]["chalk_json"]
             assert "DOCKER_BASE_IMAGES" in mark, mark
             assert "DOCKER_COPY_IMAGES" in mark, mark
