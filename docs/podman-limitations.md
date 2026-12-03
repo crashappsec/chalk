@@ -34,8 +34,29 @@ fixtures and commands. They do not establish a general version floor or full
 support for those engine releases. A per-instruction network optimization uses
 a conservative Buildah threshold independently of the general host gate.
 
-This preparation does not add Podman build policy evaluation. Existing public
-Docker policy behavior remains separate. Registry transfer, backend report
-receipt and association, execution telemetry, and heartbeat validation require
-separate end-to-end evidence. Installer behavior and stale interposition copies
-remain outside this preparation.
+Podman build and push commands (`podman build` and `podman push`) evaluate and
+enforce configured build policies using the same policy engine and rules as
+Docker, with the following contract and remaining limitations:
+
+- **Stage reachability (`--skip-unused-stages`):** By default, Podman build
+  policy evaluation checks reachable stages only (matching BuildKit and Buildah's
+  default `--skip-unused-stages=true`), unless `--skip-unused-stages=false` is
+  explicitly passed.
+- **Uninstrumentable builds:** Builds that Chalk cannot wrap or instrument
+  (`FROM scratch`, `podman.wrap_entrypoint = false`, cross-platform builds,
+  `virtual_chalk`) still undergo build policy evaluation and enforcement before
+  Chalk decides whether to instrument or pass through. Enforcing violations exit
+  `1` without launching `podman`; passing and observe-mode builds flush policy
+  reports and `GITHUB_STEP_SUMMARY` before handing off to native `podman build`.
+- **Unrecognized build or push forms:** When an enforcing policy is active and a
+  `podman build` or `podman push` invocation cannot be parsed (for example,
+  unrecognized flags or `-f -`), Chalk evaluates the failure under
+  `policy.on_error` rather than silently bypassing enforcement.
+- **Out-of-scope commands (follow-up):** `podman manifest push` and direct
+  `buildah bud` invocations are not yet policy-gated.
+- **Redbox / DNS policies:** Policy-controlled Redbox DNS modes (`enable` /
+  `disable` / `auto`) are deferred to a follow-up phase.
+
+Registry transfer, backend report receipt and association, execution telemetry,
+and heartbeat validation require separate end-to-end evidence. Installer behavior
+and stale interposition copies remain outside this preparation.

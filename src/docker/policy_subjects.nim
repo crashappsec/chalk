@@ -7,6 +7,56 @@ import std/[os, parsecsv, sequtils, streams, strutils, tables]
 import ".."/[policy/engine, types]
 import "."/[dockerfile, ids, util]
 
+proc resolveBuildArgsTable(buildArgs: OrderedTableRef[string, string]): Table[string, string] =
+  result = initTable[string, string]()
+  if buildArgs == nil:
+    return
+  for k, v in buildArgs:
+    if v == "":
+      if existsEnv(k):
+        result[k] = getEnv(k)
+    else:
+      result[k] = v
+
+proc newPolicyBuildInvocation*(dockerfileText: string,
+                               dockerfilePath = "",
+                               contextArg = "",
+                               target = "",
+                               buildArgs: OrderedTableRef[string, string] = nil,
+                               extraContexts: OrderedTableRef[string, string] = nil,
+                               cacheFrom: seq[string] = @[],
+                               cacheTo: seq[string] = @[],
+                               tags: seq[string] = @[]): DockerInvocation =
+  ## Construct and evaluate a pure `DockerInvocation` from Containerfile/Dockerfile
+  ## text and CLI build inputs without invoking any container engine.
+  let foundBuildArgs = newTable[string, string]()
+  if buildArgs != nil:
+    for k, v in buildArgs:
+      foundBuildArgs[k] = v
+  let foundExtraContexts = newOrderedTable[string, string]()
+  if extraContexts != nil:
+    for k, v in extraContexts:
+      foundExtraContexts[k] = v
+  var parsedTags: seq[DockerImage]
+  for t in tags:
+    if t != "":
+      parsedTags.add(parseImage(t, defaultTag = ""))
+  result = DockerInvocation(
+    cmd:                DockerCmd.build,
+    inDockerFile:       dockerfileText,
+    dockerFileLoc:      dockerfilePath,
+    foundContext:       contextArg,
+    foundTarget:        target,
+    foundBuildArgs:     foundBuildArgs,
+    foundExtraContexts: foundExtraContexts,
+    foundLabels:        newOrderedTable[string, string](),
+    dfDirectives:       newOrderedTable[string, string](),
+    foundCacheFrom:     cacheFrom,
+    foundCacheTo:       cacheTo,
+    foundTags:          parsedTags,
+  )
+  result.evalAndExtractDockerfile(resolveBuildArgsTable(buildArgs))
+
 proc addDigest(digests: var seq[string], digest: string) =
   if digest != "" and digest notin digests:
     digests.add(digest)

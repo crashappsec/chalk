@@ -379,7 +379,8 @@ proc policySboms*(input: PolicyInput, rule: string): PolicySboms =
   for context in outputs.contexts:
     var ignore: DockerIgnore
     try:
-      ignore = loadDockerignore(context.dir, input.mainContextDockerfile(context.dir))
+      ignore = loadDockerignore(context.dir, input.mainContextDockerfile(context.dir),
+                                input.preferContainerignore)
     except CatchableError:
       # without it every package of the context is checked
       result.errors.add(newSubjectFinding(rule, "error", context.dir,

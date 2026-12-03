@@ -65,6 +65,16 @@ proc buildCommand(build: ChalkDict): string =
       discard
   "docker"
 
+proc buildEngine(build: ChalkDict): string =
+  if build != nil and "engine" in build:
+    try:
+      let engine = unpack[string](build["engine"])
+      if engine != "":
+        return engine
+    except CatchableError:
+      discard
+  "docker"
+
 proc buildTags(build: ChalkDict): seq[string] =
   if build != nil and "tags" in build:
     try:
@@ -311,12 +321,13 @@ proc renderPolicySummary*(policies:        seq[PolicyResult],
                           reportLocations: seq[string] = @[],
                           version          = ""): string =
   let
+    engine  = buildEngine(build)
     command = buildCommand(build)
     tags    = buildTags(build)
   var lines = callout(policies, command)
   lines.add(notices(policies))
   lines.add("")
-  var heading = "#### Chalk build policy · docker " & mdText(command, 20)
+  var heading = "#### Chalk build policy · " & mdText(engine, 20) & " " & mdText(command, 20)
   if len(tags) > 0:
     heading &= " · " & mdCode(tags[0], 150, inTable = false)
     if len(tags) > 1:

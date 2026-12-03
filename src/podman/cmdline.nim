@@ -7,7 +7,9 @@
 
 import std/[
   options,
+  os,
   strutils,
+  tables,
 ]
 import "./notice"
 import "./report"
@@ -147,6 +149,56 @@ proc noticeTarget(args: seq[string]): Option[NoticeTarget] =
     leadingFlag: leadingFlag,
   ))
 
+const fallbackConfidentialFlags = [
+  "--build-arg",
+  "--secret",
+  "--ssh",
+  "--env",
+  "--build-context",
+  "--sbom-scanner-command",
+  "--creds",
+  "--decryption-key",
+  "--encryption-key",
+  "--cert-dir",
+]
+
+proc redactFallbackArgs(args: seq[string]): tuple[
+    reportArgs: seq[string],
+    confidentialArgs: seq[PodmanConfidentialArg],
+  ] =
+  result.reportArgs = args
+  var i = 0
+  while i < len(args):
+    let cur = args[i]
+    if cur == "--":
+      break
+    var handled = false
+    for flag in fallbackConfidentialFlags:
+      let prefix = flag & "="
+      if cur == flag:
+        if i + 1 < len(args) and args[i + 1] != "--":
+          result.confidentialArgs.add(PodmanConfidentialArg(
+            flag: flag,
+            value: args[i + 1],
+          ))
+          result.reportArgs[i + 1] = redactedArgText
+          i += 2
+          handled = true
+        break
+      elif cur.startsWith(prefix):
+        let value = cur[len(prefix) .. ^1]
+        if value != "":
+          result.confidentialArgs.add(PodmanConfidentialArg(
+            flag: flag,
+            value: value,
+          ))
+          result.reportArgs[i] = prefix & redactedArgText
+        i += 1
+        handled = true
+        break
+    if not handled:
+      i += 1
+
 proc quietPassThrough(args: seq[string]): PodmanRoute =
   return PodmanRoute(
     kind:         prPassThrough,
@@ -159,13 +211,16 @@ proc passThrough(args: seq[string], reason: PodmanSkipReason): PodmanRoute =
   if targetOpt.isNone():
     return quietPassThrough(args)
   let target = targetOpt.get()
+  let redacted = redactFallbackArgs(args)
   return PodmanRoute(
     kind: prPassThrough,
     skip: some(PodmanSkip(
       operation: target.operation,
       reason:    reason,
     )),
-    originalArgs: args,
+    originalArgs:     args,
+    reportArgs:       redacted.reportArgs,
+    confidentialArgs: redacted.confidentialArgs,
   )
 
 proc unmatchedPassThrough(args: seq[string]): PodmanRoute =
@@ -173,6 +228,7 @@ proc unmatchedPassThrough(args: seq[string]): PodmanRoute =
   if targetOpt.isNone():
     return quietPassThrough(args)
   let target = targetOpt.get()
+  let redacted = redactFallbackArgs(args)
   let reason =
     if target.leadingFlag.isSome():
       PodmanSkipReason(
@@ -182,9 +238,11 @@ proc unmatchedPassThrough(args: seq[string]): PodmanRoute =
     else:
       PodmanSkipReason(kind: psrUnsupportedCommandForm)
   return PodmanRoute(
-    kind:         prPassThrough,
-    skip:         some(PodmanSkip(operation: target.operation, reason: reason)),
-    originalArgs: args,
+    kind:             prPassThrough,
+    skip:             some(PodmanSkip(operation: target.operation, reason: reason)),
+    originalArgs:     args,
+    reportArgs:       redacted.reportArgs,
+    confidentialArgs: redacted.confidentialArgs,
   )
 
 proc unsupportedFlagReason(raw: string): PodmanSkipReason =
@@ -228,6 +286,9 @@ type
     bfrTarget,
     bfrPull,
     bfrAuthfile,
+    bfrCacheFrom,
+    bfrCacheTo,
+    bfrSkipUnusedStages,
     bfrSbomLast,
     bfrSbomScannerCommand
   BuildFlagSpec = object
@@ -259,8 +320,10 @@ const buildFlags = [
   BuildFlagSpec(names: @["--ssh"],           arity: bfaValue,         role: bfrConfidential),
   BuildFlagSpec(names: @["--env"],           arity: bfaValue,         role: bfrConfidential),
   BuildFlagSpec(names: @["--label"],         arity: bfaValue,         role: bfrForward),
-  BuildFlagSpec(names: @["--cache-from"],    arity: bfaValue,         role: bfrForward),
-  BuildFlagSpec(names: @["--cache-to"],      arity: bfaValue,         role: bfrForward),
+  BuildFlagSpec(names: @["--cache-from"],    arity: bfaValue,         role: bfrCacheFrom),
+  BuildFlagSpec(names: @["--cache-to"],      arity: bfaValue,         role: bfrCacheTo),
+  BuildFlagSpec(names: @["--skip-unused-stages"],
+                                             arity: bfaBare,          role: bfrSkipUnusedStages),
   BuildFlagSpec(names: @["--network"],       arity: bfaValue,         role: bfrForward),
   BuildFlagSpec(names: @["--annotation"],    arity: bfaValue,         role: bfrForward),
   BuildFlagSpec(names: @["--no-cache"],      arity: bfaBare,          role: bfrForward),
@@ -594,6 +657,11 @@ proc classifyPodmanArgs*(args: seq[string]): PodmanRoute =
     dashDashIndex  = -1
     tags: seq[string]
     contextNames: seq[string]
+    buildArgs      = newOrderedTable[string, string]()
+    extraContexts  = newOrderedTable[string, string]()
+    cacheFrom: seq[string]
+    cacheTo: seq[string]
+    skipUnusedStages = none(bool)
     confidentialArgs: seq[PodmanConfidentialArg]
     pullPolicy     = bppMissing
     reportArgs     = args
@@ -635,6 +703,15 @@ proc classifyPodmanArgs*(args: seq[string]): PodmanRoute =
       of bfrConfidential:
         if value == "":
           return passThrough(args, invalidFlagReason(matched.flagName))
+        if matched.flagName == "--build-arg":
+          let eq = value.find('=')
+          if eq > 0:
+            buildArgs[value[0 ..< eq]] = value[eq + 1 .. ^1]
+          elif eq < 0:
+            if existsEnv(value):
+              buildArgs[value] = getEnv(value)
+            else:
+              buildArgs[value] = ""
         redactValue(matched.valueIndex, matched.equalsPrefix,
                     matched.flagName, value)
       of bfrFile:
@@ -670,6 +747,8 @@ proc classifyPodmanArgs*(args: seq[string]): PodmanRoute =
         if contextName in contextNames:
           return passThrough(args, invalidFlagReason("--build-context"))
         contextNames.add(contextName)
+        let eq = value.find('=')
+        extraContexts[contextName] = value[eq + 1 .. ^1]
         redactValue(matched.valueIndex, matched.equalsPrefix,
                     matched.flagName, value)
       of bfrTarget:
@@ -687,6 +766,15 @@ proc classifyPodmanArgs*(args: seq[string]): PodmanRoute =
           pullPolicy = parsePullPolicy(value).get()
       of bfrAuthfile:
         authfile = value
+      of bfrCacheFrom:
+        if value != "":
+          cacheFrom.add(value)
+      of bfrCacheTo:
+        if value != "":
+          cacheTo.add(value)
+      of bfrSkipUnusedStages:
+        skipUnusedStages = some(matched.kind == fmBare or
+                                value in ["true", "True", "TRUE"])
       of bfrSbomLast:
         case matched.flagName
         of "--sbom":
@@ -747,6 +835,11 @@ proc classifyPodmanArgs*(args: seq[string]): PodmanRoute =
       target:             target,
       customerIidFile:    iidFile,
       contextNames:       contextNames,
+      buildArgs:          buildArgs,
+      extraContexts:      extraContexts,
+      cacheFrom:          cacheFrom,
+      cacheTo:            cacheTo,
+      skipUnusedStages:   skipUnusedStages,
       pullPolicy:         pullPolicy,
       fileValueIndex:     fileValueIndex,
       fileEqualsPrefix:   filePrefix,

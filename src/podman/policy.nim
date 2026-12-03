@@ -1,0 +1,365 @@
+##
+## Copyright (c) 2026, Crash Override, Inc.
+##
+## This file is part of Chalk
+## (see https://crashoverride.com/docs/chalk)
+##
+
+## Build and push policy evaluation and mark metadata helpers for Podman.
+import std/[
+  options,
+  os,
+  strutils,
+  tables,
+]
+import ".."/[
+  collect,
+  policy/engine,
+  policy/summary,
+  run_management,
+  types,
+  utils/exec,
+  utils/files,
+  utils/tables,
+]
+import "../docker"/[
+  dockerfile,
+  ids,
+  policy as docker_policy,
+  policy_subjects,
+]
+import "./chalk_platform"
+import "./notice"
+import "./report"
+import "./types" as podman_types
+
+export engine
+
+proc podmanPolicyEnabled*(): bool =
+  ## Safe check that handles unit tests invoked without loaded con4m config.
+  if con4mRuntime == nil:
+    return false
+  return policyEnabled()
+
+proc podmanBuildInfo*(spec: podman_types.PodmanBuildSpec,
+                      target: Option[ChalkPlatform],
+                      containerfilePath = ""): ChalkDict =
+  var platforms: seq[string]
+  if target.isSome():
+    platforms.add($target.get())
+  elif spec.requestedPlatform.isSome():
+    platforms.add($spec.requestedPlatform.get())
+  let dfPath =
+    if containerfilePath != "": containerfilePath
+    elif spec.resolvedContainerfile != "": spec.resolvedContainerfile
+    else: spec.containerfileArg
+  result = ChalkDict()
+  result["engine"]          = pack("podman")
+  result["command"]         = pack("build")
+  result["dockerfile_path"] = pack(dfPath)
+  result["context"]         = pack(spec.contextArg)
+  result["tags"]            = pack(spec.tags)
+  result["platforms"]       = pack(platforms)
+
+proc podmanPushInfo*(route: podman_types.PodmanRoute): ChalkDict =
+  let pushTarget = route.destination.get(route.image)
+  result = ChalkDict()
+  result["engine"]  = pack("podman")
+  result["command"] = pack("push")
+  result["tags"]    = pack(@[pushTarget])
+
+proc podmanFallbackInfo*(operation: string,
+                         args: seq[string] = @[]): ChalkDict =
+  result = ChalkDict()
+  result["engine"]  = pack("podman")
+  result["command"] = pack(operation)
+  if operation == "build":
+    result["dockerfile_path"] = pack("")
+    result["context"]         = pack("")
+    result["tags"]            = pack(newSeq[string]())
+    result["platforms"]       = pack(newSeq[string]())
+  else:
+    result["tags"] = pack(newSeq[string]())
+
+proc podmanBuildRepo(contextArg: string): string =
+  let dir = contextArg.localDir()
+  if dir != "":
+    result = gitOriginRepo(dir)
+  elif contextArg != "" and contextArg != "-":
+    if "://" in contextArg or contextArg.startsWith("git@") or
+       contextArg.endsWith(".git"):
+      result = normalizeRepo(contextArg)
+  if result == "":
+    result = repoFromEnv()
+
+proc podmanPushRepo(): string =
+  result = gitOriginRepo(getCurrentDir())
+  if result == "":
+    result = repoFromEnv()
+
+proc podmanBuildRepoResolver(contextArg: string): PolicyRepoResolver =
+  return proc(): string = podmanBuildRepo(contextArg)
+
+proc podmanPushRepoResolver(): PolicyRepoResolver =
+  return proc(): string = podmanPushRepo()
+
+proc resolvePolicyContainerfile*(spec: podman_types.PodmanBuildSpec): tuple[
+    contextDir: string,
+    containerfilePath: string,
+    text: string,
+  ] =
+  ## Locate and read the Containerfile for policy evaluation independently of
+  ## Podman entrypoint-injection eligibility (supports FROM scratch, heredocs,
+  ## escape directives, ARG-in-FROM, cross-platform builds, etc.).
+  let contextDir =
+    if spec.resolvedContext != "": spec.resolvedContext
+    else: spec.contextArg.localDir()
+  result.contextDir = contextDir
+
+  if spec.resolvedContainerfile != "" and spec.containerfileText != "":
+    result.containerfilePath = spec.resolvedContainerfile
+    result.text = spec.containerfileText
+    return
+
+  var candidate = ""
+  if spec.containerfileArg != "":
+    if spec.containerfileArg == "-":
+      raise newException(ValueError, "Containerfile from stdin (-f -) cannot be inspected for build policy")
+    candidate = spec.containerfileArg.resolvePath()
+    if not fileExists(candidate) and contextDir != "":
+      let inContext = (contextDir / spec.containerfileArg).resolvePath()
+      if fileExists(inContext):
+        candidate = inContext
+  elif contextDir != "":
+    let cf = (contextDir / "Containerfile").resolvePath()
+    let df = (contextDir / "Dockerfile").resolvePath()
+    if fileExists(cf):
+      candidate = cf
+    elif fileExists(df):
+      candidate = df
+
+  if candidate == "" or not fileExists(candidate):
+    raise newException(ValueError, "could not locate Containerfile or Dockerfile for build policy")
+
+  result.containerfilePath = candidate
+  result.text = readFile(candidate)
+
+proc newPodmanPolicyInvocation*(spec: podman_types.PodmanBuildSpec,
+                                containerfileText: string,
+                                containerfilePath = ""): DockerInvocation =
+  newPolicyBuildInvocation(
+    dockerfileText = containerfileText,
+    dockerfilePath = containerfilePath,
+    contextArg     = spec.contextArg,
+    target         = spec.target,
+    buildArgs      = spec.buildArgs,
+    extraContexts  = spec.extraContexts,
+    cacheFrom      = spec.cacheFrom,
+    cacheTo        = spec.cacheTo,
+    tags           = spec.tags,
+  )
+
+proc populatePodmanMarkPolicyMetadata*(spec: podman_types.PodmanBuildSpec,
+                                       baseChalk: ChalkObj,
+                                       dict: ChalkDict) =
+  ## Populate DOCKER_BASE_IMAGES, DOCKER_COPY_IMAGES, and
+  ## DOCKER_ADDITIONAL_CONTEXTS into `dict` using the shared Docker formatters
+  ## so `podman push` (and cross-engine `docker push`) can evaluate policy rules.
+  if spec.extraContexts != nil and len(spec.extraContexts) > 0:
+    dict.setIfNeeded("DOCKER_ADDITIONAL_CONTEXTS", spec.extraContexts)
+  if spec.containerfileText == "":
+    return
+  let ctx = newPodmanPolicyInvocation(
+    spec,
+    spec.containerfileText,
+    spec.resolvedContainerfile,
+  )
+  if baseChalk != nil:
+    let targetSection = ctx.getTargetDockerSection()
+    if targetSection != nil:
+      let baseSection = ctx.getBaseDockerSection(targetSection)
+      if baseSection != nil:
+        if "_IMAGE_CONFIG_DIGEST" notin baseChalk.collectedData:
+          let digest = baseChalk.imageId.extractDockerHash()
+          if digest != "":
+            baseChalk.collectedData["_IMAGE_CONFIG_DIGEST"] = pack(digest)
+        if "_METADATA_ID" notin baseChalk.collectedData and
+           baseChalk.extract != nil and "METADATA_ID" in baseChalk.extract:
+          baseChalk.collectedData["_METADATA_ID"] = baseChalk.extract["METADATA_ID"]
+        baseSection.chalk = baseChalk
+  let allStages = not spec.skipUnusedStages.get(true)
+  dict.setIfNeeded("DOCKER_BASE_IMAGES", ctx.formatBaseImages(allStages = allStages))
+  let copyImages = ctx.formatCopyImages()
+  if len(copyImages) > 0:
+    dict.setIfNeeded("DOCKER_COPY_IMAGES", copyImages)
+
+proc addPodmanPolicyContexts*(input: var PolicyInput,
+                              spec: podman_types.PodmanBuildSpec,
+                              contextDir: string) =
+  if contextDir != "" and dirExists(contextDir):
+    input.contextDirs.add(contextDir)
+    input.mainContextDir = contextDir
+  elif spec.contextArg == "-":
+    input.contextErrors.add(contextError("the build context from stdin", "-"))
+  else:
+    input.contextErrors.add(contextError("the build context", spec.contextArg))
+  if spec.extraContexts != nil:
+    for name, value in spec.extraContexts:
+      if value.isImageContext():
+        continue
+      let dir = value.localDir()
+      if dir == "":
+        input.contextErrors.add(contextError("the build context " & name, value))
+      elif dir notin input.contextDirs:
+        input.contextDirs.add(dir)
+
+proc evaluatePodmanBuildPolicies*(spec: podman_types.PodmanBuildSpec,
+                                  target: Option[ChalkPlatform] = none(ChalkPlatform)) =
+  if not podmanPolicyEnabled():
+    return
+  let allStages = not spec.skipUnusedStages.get(true)
+  var
+    resolvedContextDir = spec.resolvedContext
+    resolvedDfPath     = spec.resolvedContainerfile
+    resolvedDfText     = spec.containerfileText
+    resolveErr         = ""
+  try:
+    let resolved = resolvePolicyContainerfile(spec)
+    resolvedContextDir = resolved.contextDir
+    resolvedDfPath     = resolved.containerfilePath
+    resolvedDfText     = resolved.text
+  except CatchableError:
+    resolveErr = getCurrentExceptionMsg()
+    if resolvedContextDir == "":
+      resolvedContextDir = spec.contextArg.localDir()
+
+  let build = podmanBuildInfo(spec, target, resolvedDfPath)
+  let collect = proc(): PolicyInput =
+    if resolveErr != "":
+      raise newException(ValueError, resolveErr)
+    try:
+      let ctx = newPodmanPolicyInvocation(spec, resolvedDfText, resolvedDfPath)
+      result = ctx.buildSubjects(allStages = allStages)
+      result.addPullRefs(ctx)
+      result.addCommandInput("build", ctx.buildPushTargets())
+    except CatchableError:
+      result = PolicyInput()
+      result.errors.add(collectionError("could not collect policy subjects: " &
+                                        getCurrentExceptionMsg()))
+    if result.command == "":
+      # Still honor --cache-to push targets even if Containerfile parsing failed.
+      let fallbackCtx = DockerInvocation(
+        cmd:            DockerCmd.build,
+        foundCacheFrom: spec.cacheFrom,
+        foundCacheTo:   spec.cacheTo,
+        foundBuildArgs: newTable[string, string](),
+      )
+      if spec.buildArgs != nil:
+        for k, v in spec.buildArgs:
+          fallbackCtx.foundBuildArgs[k] = v
+      result.addPullRefs(fallbackCtx)
+      result.addCommandInput("build", fallbackCtx.buildPushTargets())
+    result.preferContainerignore = true
+    result.host = hostInfo.copy()
+
+  let collectContext = proc(input: var PolicyInput) =
+    input.addPodmanPolicyContexts(spec, resolvedContextDir)
+    input.dockerfilePath = resolvedDfPath
+    input.preferContainerignore = true
+    input.repoPath = repoPathResolver()
+
+  evaluatePolicies(build, collect, podmanBuildRepoResolver(spec.contextArg), collectContext)
+
+proc evaluatePodmanPushPolicies*(route: podman_types.PodmanRoute, chalk: ChalkObj) =
+  if not podmanPolicyEnabled():
+    return
+  let pushTarget = route.destination.get(route.image)
+  let build = podmanPushInfo(route)
+  let collect = proc(): PolicyInput =
+    result = pushInput(chalk, route.image)
+    result.addCommandInput("push", @[pushTarget])
+    result.preferContainerignore = true
+    if chalk != nil and chalk.extract != nil:
+      result.pushMarks.add(chalk.extract)
+  evaluatePolicies(build, collect, podmanPushRepoResolver())
+
+proc evaluateFailedPodmanPolicies*(operation, reason: string,
+                                   info: ChalkDict,
+                                   contextArg = "") =
+  ## Called when a build or push cannot be parsed or prepared before its
+  ## policies run. Reports the failure as a collection error so
+  ## `policy.on_error` decides instead of silently bypassing enforcement.
+  if not podmanPolicyEnabled() or policyEvaluated:
+    return
+  let collect = proc(): PolicyInput =
+    raise newException(ValueError, reason)
+  let resolver =
+    if operation == "push": podmanPushRepoResolver()
+    else: podmanBuildRepoResolver(contextArg)
+  evaluatePolicies(info, collect, resolver)
+
+proc skipReasonMessage*(skip: PodmanSkip): string =
+  case skip.reason.kind
+  of psrUnsupportedFlag:
+    if skip.reason.flag.isSome():
+      return "unsupported podman flag: " & string(skip.reason.flag.get())
+    return "unsupported podman flag"
+  of psrInvalidFlag:
+    if skip.reason.flag.isSome():
+      return "invalid or unsupported podman flag value: " & string(skip.reason.flag.get())
+    return "invalid podman flag value"
+  of psrUnsupportedCommandForm:
+    return "unsupported podman command form"
+  of psrOperandUnavailable:
+    return "podman build context operand is missing or ambiguous"
+  of psrNonLocalContext:
+    return "non-local podman build context cannot be inspected"
+  of psrImageScanUnavailable:
+    return "could not inspect local podman image before push"
+  of psrUnsupportedReference:
+    return "unsupported podman image reference"
+  else:
+    return "podman command cannot be evaluated for policy: " & $skip.reason.kind
+
+proc flushPodmanPolicyBeforePassThrough*(reportArgs: seq[string],
+                                         confidentialArgs: seq[podman_types.PodmanConfidentialArg],
+                                         quietOutput = false) =
+  ## Emit policy reporting and GITHUB_STEP_SUMMARY before `execReplacingSelf`
+  ## hands off to native `podman` (for observe-mode or passing uninstrumentable
+  ## builds), since `execve` never returns to Chalk.
+  if policyOutcome == nil:
+    return
+  try:
+    if "_POLICY_RESULTS" notin subscribedKeys:
+      initCollection(collectHost = false)
+    doPodmanReporting(reportArgs, confidentialArgs, "report", quietOutput)
+  except CatchableError:
+    error("podman policy: reporting before passthrough failed: " &
+          getCurrentExceptionMsg())
+  try:
+    writePolicySummary()
+  except CatchableError:
+    warn("policy: could not write the GitHub step summary: " &
+         getCurrentExceptionMsg())
+
+proc podmanPolicyBlocked*(reportArgs: seq[string],
+                          confidentialArgs: seq[podman_types.PodmanConfidentialArg],
+                          quietOutput = false,
+                          msg = "") {.noreturn.} =
+  ## Stop a build or push refused by build policy without running native podman.
+  let reason = if msg != "": msg else: getCurrentExceptionMsg()
+  if reason != "":
+    error(reason)
+  setExitCode(1)
+  try:
+    if "_POLICY_RESULTS" notin subscribedKeys:
+      initCollection(collectHost = false)
+    doPodmanReporting(reportArgs, confidentialArgs, "fail", quietOutput)
+  except CatchableError:
+    error("podman policy: reporting failed: " & getCurrentExceptionMsg())
+  try:
+    writePolicySummary()
+  except CatchableError:
+    warn("policy: could not write the GitHub step summary: " &
+         getCurrentExceptionMsg())
+  quitChalkWithStatus(1)
