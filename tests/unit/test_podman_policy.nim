@@ -359,8 +359,10 @@ proc testReviewRegressionFixes() =
     classifyPodmanArgs(@["build", "."]).spec,
     "FROM evil.io/builder:1\nFROM alpine:3.20\nCOPY --from=0 /bin/app /app\n",
   )
+  let unnamedBaseDict = multiUnnamed.formatBaseImages()
+  doAssert "0" in unnamedBaseDict and "" in unnamedBaseDict
   let unnamedDict = ChalkDict()
-  unnamedDict["DOCKER_BASE_IMAGES"] = pack(multiUnnamed.formatBaseImages())
+  unnamedDict["DOCKER_BASE_IMAGES"] = pack(unnamedBaseDict)
   unnamedDict["DOCKER_COPY_IMAGES"] = pack(multiUnnamed.formatCopyImages())
   let unnamedJson = pack(unnamedDict).boxToJson()
   let unnamedExtracted = ChalkObj(extract: unpack[ChalkDict](parseJson(unnamedJson).nimJsonToBox()))

@@ -1408,11 +1408,11 @@ proc stageDictKey(sections: seq[DockerFileSection], idx: int): string =
   let alias = sections[idx].alias
   if alias != "":
     return alias
-  var unnamed = 0
-  for s in sections:
+  var lastUnnamed = -1
+  for i, s in sections:
     if s.alias == "":
-      inc(unnamed)
-  if unnamed <= 1:
+      lastUnnamed = i
+  if idx == lastUnnamed:
     return ""
   return $idx
 
