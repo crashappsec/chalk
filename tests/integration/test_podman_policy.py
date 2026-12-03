@@ -575,7 +575,13 @@ def run_all() -> None:
                     "local/app:marked",
                     "__CTX__",
                 ],
-                golden_policy(mode="enforce"),
+                golden_policy(
+                    mode="enforce",
+                    extra=(
+                        "mark_template.mark_default.key.DOCKER_ADDITIONAL_CONTEXTS.use"
+                        " = true\n"
+                    ),
+                ),
                 containerfile=multi_cf,
             )
             assert res_mark["returncode"] == 0, res_mark
