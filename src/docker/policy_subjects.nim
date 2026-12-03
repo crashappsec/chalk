@@ -7,15 +7,21 @@ import std/[os, parsecsv, sequtils, streams, strutils, tables]
 import ".."/[policy/engine, types]
 import "."/[dockerfile, ids, util]
 
-proc resolveBuildArgsTable(buildArgs: OrderedTableRef[string, string]): Table[string, string] =
+proc resolveBuildArgsTable(buildArgs: OrderedTableRef[string, string],
+                           targetPlatform: DockerPlatform = nil,
+                           buildPlatform: DockerPlatform = nil): Table[string, string] =
   result = initTable[string, string]()
-  if buildArgs == nil:
-    return
-  for k, v in buildArgs:
-    if v == "":
-      if existsEnv(k):
-        result[k] = getEnv(k)
-    else:
+  let
+    effBuild  = if buildPlatform != nil: buildPlatform else: getSystemBuildPlatform()
+    effTarget = if targetPlatform != nil: targetPlatform else: effBuild
+  for k, v in effBuild.args("BUILD"):
+    result[k] = v
+  for k, v in effTarget.args("TARGET"):
+    result[k] = v
+  if buildArgs != nil:
+    # Preserve explicit CLI values verbatim (including explicit empty `--build-arg K=`).
+    # Bare `--build-arg K` without `=` is resolved from the environment at CLI parse time.
+    for k, v in buildArgs:
       result[k] = v
 
 proc newPolicyBuildInvocation*(dockerfileText: string,
@@ -26,7 +32,9 @@ proc newPolicyBuildInvocation*(dockerfileText: string,
                                extraContexts: OrderedTableRef[string, string] = nil,
                                cacheFrom: seq[string] = @[],
                                cacheTo: seq[string] = @[],
-                               tags: seq[string] = @[]): DockerInvocation =
+                               tags: seq[string] = @[],
+                               targetPlatform: DockerPlatform = nil,
+                               buildPlatform: DockerPlatform = nil): DockerInvocation =
   ## Construct and evaluate a pure `DockerInvocation` from Containerfile/Dockerfile
   ## text and CLI build inputs without invoking any container engine.
   let foundBuildArgs = newTable[string, string]()
@@ -41,6 +49,9 @@ proc newPolicyBuildInvocation*(dockerfileText: string,
   for t in tags:
     if t != "":
       parsedTags.add(parseImage(t, defaultTag = ""))
+  let
+    effBuild  = if buildPlatform != nil: buildPlatform else: getSystemBuildPlatform()
+    effTarget = if targetPlatform != nil: targetPlatform else: effBuild
   result = DockerInvocation(
     cmd:                DockerCmd.build,
     inDockerFile:       dockerfileText,
@@ -54,8 +65,9 @@ proc newPolicyBuildInvocation*(dockerfileText: string,
     foundCacheFrom:     cacheFrom,
     foundCacheTo:       cacheTo,
     foundTags:          parsedTags,
+    platforms:          @[effTarget],
   )
-  result.evalAndExtractDockerfile(resolveBuildArgsTable(buildArgs))
+  result.evalAndExtractDockerfile(resolveBuildArgsTable(buildArgs, effTarget, effBuild))
 
 proc addDigest(digests: var seq[string], digest: string) =
   if digest != "" and digest notin digests:
@@ -67,7 +79,7 @@ proc addContext(input: var PolicyInput, context: NamedContext, stage, source: st
     discard # not a container image
   of nckUnresolved:
     input.errors.add(collectionError("cannot determine image identity for named context: " &
-                                     context.name & "=" & context.value))
+                                     context.name & "=" & sanitizeContextRef(context.value)))
   of nckImage:
     var digests: seq[string]
     digests.addDigest(context.image.digest)

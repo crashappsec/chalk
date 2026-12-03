@@ -133,20 +133,21 @@ proc subjectRef(f: PolicyFinding): string =
     return mdCode(f.imageRef())
   if f.subject == "":
     return "-"
-  result = mdCode(f.subject)
+  result = mdCode(withoutQuery(f.subject))
   if f.location != "":
     result &= " " & mdText(f.location)
 
 proc usedAs(f: PolicyFinding): string =
   result =
     case f.source
-    of "from":       "FROM"
-    of "copy_from":  "COPY --from"
-    of "mount_from": "RUN --mount from"
-    of "push":       "push target"
-    of "syntax":     "BuildKit frontend"
-    of "cache_from": "--cache-from"
-    else:            f.source
+    of "from":         "FROM"
+    of "copy_from":    "COPY --from"
+    of "mount_from":   "RUN --mount from"
+    of "push":         "push target"
+    of "syntax":       "BuildKit frontend"
+    of "cache_from":   "--cache-from"
+    of "sbom_scanner": "--sbom-scanner-image"
+    else:              f.source
   # unnamed stages are numbered
   if f.stage != "" and not f.stage.allCharsInSet(Digits):
     result &= " (stage " & f.stage & ")"
@@ -198,7 +199,7 @@ proc sentence(text: string): string =
   if result != "" and result[^1] notin {'.', '!', '?'}:
     result &= "."
 
-proc callout(policies: seq[PolicyResult], command: string): seq[string] =
+proc callout(policies: seq[PolicyResult], command: string, engine = "docker"): seq[string] =
   var
     blocked, violating, erroring: seq[PolicyResult]
     blockedFindings, violations, errors: seq[PolicyFinding]
@@ -231,7 +232,7 @@ proc callout(policies: seq[PolicyResult], command: string): seq[string] =
     var refs = policyRefs(ids)
     refs = (if refs == "the policy": "" else: refs & ", ") & "enforce"
     return @["> [!CAUTION]",
-             "> **Blocked** — `docker " & mdText(command, 20) & "` stopped before " &
+             "> **Blocked** — `" & mdText(engine, 20) & " " & mdText(command, 20) & "` stopped before " &
              verb & ": " & phrase & " (" & refs & ")."]
   if len(violating) > 0:
     var ids: seq[string]
@@ -324,7 +325,7 @@ proc renderPolicySummary*(policies:        seq[PolicyResult],
     engine  = buildEngine(build)
     command = buildCommand(build)
     tags    = buildTags(build)
-  var lines = callout(policies, command)
+  var lines = callout(policies, command, engine)
   lines.add(notices(policies))
   lines.add("")
   var heading = "#### Chalk build policy · " & mdText(engine, 20) & " " & mdText(command, 20)

@@ -62,9 +62,15 @@ if argv == ["info", "--format", "json"]:
     }))
     sys.exit(0)
 
-if argv and argv[0] == "build":
-    if "--iidfile" in argv:
-        Path(argv[argv.index("--iidfile") + 1]).write_text("sha256:" + "a" * 64 + "\n")
+cmd = list(argv)
+while cmd and cmd[0].startswith("-"):
+    cmd.pop(0)
+if cmd[:2] in (["image", "build"], ["image", "push"], ["buildx", "build"]):
+    cmd = cmd[1:]
+
+if cmd and cmd[0] == "build":
+    if "--iidfile" in cmd:
+        Path(cmd[cmd.index("--iidfile") + 1]).write_text("sha256:" + "a" * 64 + "\n")
     sys.exit(0)
 
 if argv[:2] == ["image", "inspect"]:
@@ -97,7 +103,7 @@ if argv[:2] == ["cp", "policy-scan-container:/chalk.json"]:
 if argv == ["rm", "--force", "policy-scan-container"]:
     sys.exit(0)
 
-if argv and argv[0] == "push":
+if cmd and cmd[0] == "push":
     sys.exit(0)
 
 sys.stderr.write("unexpected fake podman call: " + repr(argv) + "\n")
@@ -241,12 +247,29 @@ def policy_results(res: dict) -> list[dict]:
     return out
 
 
+def normalized_subcmd(argv: list[str]) -> list[str]:
+    cmd = list(argv)
+    while cmd and cmd[0].startswith("-"):
+        cmd.pop(0)
+    if cmd[:2] in (["image", "build"], ["image", "push"], ["buildx", "build"]):
+        cmd = cmd[1:]
+    return cmd
+
+
 def build_calls(res: dict) -> list[dict]:
-    return [c for c in res["calls"] if c["argv"] and c["argv"][0] == "build"]
+    return [
+        c
+        for c in res["calls"]
+        if normalized_subcmd(c["argv"]) and normalized_subcmd(c["argv"])[0] == "build"
+    ]
 
 
 def push_calls(res: dict) -> list[dict]:
-    return [c for c in res["calls"] if c["argv"] and c["argv"][0] == "push"]
+    return [
+        c
+        for c in res["calls"]
+        if normalized_subcmd(c["argv"]) and normalized_subcmd(c["argv"])[0] == "push"
+    ]
 
 
 def golden_policy(
@@ -529,7 +552,10 @@ def run_all() -> None:
         assert res_reg_pull["returncode"] == 1, res_reg_pull
         assert len(build_calls(res_reg_pull)) == 0, res_reg_pull["calls"]
         assert policy_results(res_reg_pull)[0]["result"] == "blocked", res_reg_pull
-        assert "podman build" in res_reg_pull["summary"], res_reg_pull["summary"]
+        assert "`podman build` stopped" in res_reg_pull["summary"], res_reg_pull[
+            "summary"
+        ]
+        assert "`docker build`" not in res_reg_pull["summary"], res_reg_pull["summary"]
 
         custom_cfg = (
             "func deny_custom(image: string, digest: string, stage: string, source: string) {\n"
@@ -657,7 +683,10 @@ def run_all() -> None:
         assert res_push_dst["returncode"] == 1, res_push_dst
         assert len(push_calls(res_push_dst)) == 0, res_push_dst["calls"]
         assert policy_results(res_push_dst)[0]["result"] == "blocked", res_push_dst
-        assert "podman push" in res_push_dst["summary"], res_push_dst["summary"]
+        assert "`podman push` stopped" in res_push_dst["summary"], res_push_dst[
+            "summary"
+        ]
+        assert "`docker push`" not in res_push_dst["summary"], res_push_dst["summary"]
         assert "evil-registry.io/org/app:1" in res_push_dst["summary"], res_push_dst[
             "summary"
         ]
@@ -859,6 +888,220 @@ def run_all() -> None:
         assert res_dep["returncode"] == 0, res_dep
         assert policy_results(res_dep)[0]["id"] == "vuln@1", res_dep
         assert policy_results(res_dep)[0]["result"] == "pass", res_dep
+
+        # 12. Review regression suite: transport push, help/flag bypasses, container-image://,
+        #     aliases/global flags, SBOM scanner image, checkInput-only parse failure,
+        #     URL credential redaction, and policy-only passthrough flush.
+        # 12a. podman push <src> docker://<denied> blocked; docker://<allowed> & dir: allowed
+        res_push_docker_deny = invoke(
+            root,
+            fake_dir,
+            "reg_push_docker_transport_deny",
+            ["push", "local/app:1", "docker://evil-registry.io/org/app:1"],
+            (
+                "policy {\n"
+                '  mode: "enforce"\n'
+                "  registries {\n"
+                "    enabled: true\n"
+                '    push_denied: [("glob", "evil-registry.io/*")]\n'
+                "  }\n"
+                "}\n"
+            ),
+            scan_mark=compliant_mark,
+        )
+        assert res_push_docker_deny["returncode"] == 1, res_push_docker_deny
+        assert len(push_calls(res_push_docker_deny)) == 0, res_push_docker_deny["calls"]
+
+        res_push_docker_allow = invoke(
+            root,
+            fake_dir,
+            "reg_push_docker_transport_allow",
+            ["push", "local/app:1", "docker://ghcr.io/allowed/app:1"],
+            reg_cfg,
+            scan_mark=compliant_mark,
+        )
+        assert res_push_docker_allow["returncode"] == 0, res_push_docker_allow
+        assert len(push_calls(res_push_docker_allow)) == 1, res_push_docker_allow[
+            "calls"
+        ]
+
+        res_push_dir = invoke(
+            root,
+            fake_dir,
+            "reg_push_dir_transport",
+            ["push", "local/app:1", "dir:/tmp/podman-out"],
+            reg_cfg,
+            scan_mark=compliant_mark,
+        )
+        assert res_push_dir["returncode"] == 0, res_push_dir
+        assert len(push_calls(res_push_dir)) == 1, res_push_dir["calls"]
+
+        # 12b. --help=false, --label -h, --noout build do not bypass enforcement
+        for name, argv in [
+            ("bypass_help_false", ["build", "--help=false", "__CTX__"]),
+            ("bypass_label_dash_h", ["build", "--label", "-h", "__CTX__"]),
+            ("bypass_noout", ["--noout", "build", "__CTX__"]),
+        ]:
+            res_bypass = invoke(
+                root,
+                fake_dir,
+                name,
+                argv,
+                golden_policy(mode="enforce", on_error="block"),
+                containerfile='FROM evil-registry.io/malware:1\nCMD ["/bin/true"]\n',
+            )
+            assert res_bypass["returncode"] == 1, (name, res_bypass)
+            assert len(res_bypass["calls"]) == 0, (name, res_bypass["calls"])
+
+        # 12c. container-image:// build context cannot bypass golden_images
+        res_cimg = invoke(
+            root,
+            fake_dir,
+            "reg_container_image_ctx_blocked",
+            [
+                "build",
+                "--build-context",
+                "base=container-image://evil-registry.io/malware:1",
+                "__CTX__",
+            ],
+            golden_policy(mode="enforce", on_error="allow"),
+            containerfile='FROM base\nCMD ["/bin/true"]\n',
+        )
+        assert res_cimg["returncode"] == 1, res_cimg
+        assert len(build_calls(res_cimg)) == 0, res_cimg["calls"]
+
+        # 12d. --sbom-scanner-image checked by pull_allowed
+        res_sbom_scan = invoke(
+            root,
+            fake_dir,
+            "reg_sbom_scanner_blocked",
+            [
+                "build",
+                "--sbom-scanner-image",
+                "evil-registry.io/scanner:1",
+                "__CTX__",
+            ],
+            reg_cfg,
+            containerfile='FROM alpine:3.20\nCMD ["/bin/true"]\n',
+        )
+        assert res_sbom_scan["returncode"] == 1, res_sbom_scan
+        assert len(build_calls(res_sbom_scan)) == 0, res_sbom_scan["calls"]
+        assert "--sbom-scanner-image" in res_sbom_scan["summary"], res_sbom_scan[
+            "summary"
+        ]
+
+        # 12e. Aliases & leading global flags evaluate real policies (even with on_error=allow)
+        for name, argv in [
+            ("alias_image_build_deny", ["image", "build", "__CTX__"]),
+            ("global_loglevel_build_deny", ["--log-level=error", "build", "__CTX__"]),
+        ]:
+            res_alias = invoke(
+                root,
+                fake_dir,
+                name,
+                argv,
+                golden_policy(mode="enforce", on_error="allow"),
+                containerfile='FROM evil-registry.io/malware:1\nCMD ["/bin/true"]\n',
+            )
+            assert res_alias["returncode"] == 1, (name, res_alias)
+            assert len(res_alias["calls"]) == 0, (name, res_alias["calls"])
+
+        res_global_ok = invoke(
+            root,
+            fake_dir,
+            "global_loglevel_build_pass",
+            ["--log-level=error", "build", "__CTX__"],
+            golden_policy(mode="enforce", on_error="block"),
+            containerfile='FROM alpine:3.20\nCMD ["/bin/true"]\n',
+        )
+        assert res_global_ok["returncode"] == 0, res_global_ok
+        assert policy_results(res_global_ok)[0]["result"] == "pass", res_global_ok
+
+        res_alias_push_deny = invoke(
+            root,
+            fake_dir,
+            "alias_image_push_deny",
+            ["image", "push", "local/app:1", "evil-registry.io/org/app:1"],
+            reg_cfg,
+            scan_mark=compliant_mark,
+        )
+        assert res_alias_push_deny["returncode"] == 1, res_alias_push_deny
+        assert len(push_calls(res_alias_push_deny)) == 0, res_alias_push_deny["calls"]
+
+        # 12f. checkInput-only rule (certificates) with on_error=block blocks on FROM ${UNSET}
+        cert_block_cfg = (
+            "policy {\n"
+            '  mode: "enforce"\n'
+            '  on_error: "block"\n'
+            "  certificates {\n"
+            "    enabled: true\n"
+            "  }\n"
+            "}\n"
+        )
+        res_cert_parse_err = invoke(
+            root,
+            fake_dir,
+            "reg_cert_only_from_unset",
+            ["build", "__CTX__"],
+            cert_block_cfg,
+            containerfile='FROM ${UNSET_BASE_VAR}\nCMD ["/bin/true"]\n',
+        )
+        assert res_cert_parse_err["returncode"] == 1, res_cert_parse_err
+        assert len(build_calls(res_cert_parse_err)) == 0, res_cert_parse_err["calls"]
+        assert (
+            policy_results(res_cert_parse_err)[0]["result"] == "blocked"
+        ), res_cert_parse_err
+
+        # 12g. Confidential --build-context URL credentials do not leak into stderr, reports, or summary
+        res_cred_ctx = invoke(
+            root,
+            fake_dir,
+            "reg_build_context_cred_redacted",
+            [
+                "build",
+                "--build-context",
+                "assets=https://user:s3cret@git.example/repo.git?token=canary",
+                "__CTX__",
+            ],
+            cert_block_cfg,
+            containerfile='FROM alpine:3.20\nCMD ["/bin/true"]\n',
+        )
+        assert res_cred_ctx["returncode"] == 1, res_cred_ctx
+        for blob in [
+            res_cred_ctx["stderr"],
+            res_cred_ctx["summary"],
+            json.dumps(res_cred_ctx["policy_reports"]),
+            json.dumps(res_cred_ctx["cmd_reports"]),
+        ]:
+            assert "s3cret" not in blob, blob
+            assert "canary" not in blob, blob
+
+        # 12h. Passthrough FROM scratch build flushes ONLY policy report (no premature command report)
+        res_scratch_audit = invoke(
+            root,
+            fake_dir,
+            "reg_scratch_policy_only_flush",
+            ["build", "__CTX__"],
+            golden_policy(mode="audit", on_error="block"),
+            containerfile="FROM scratch\n",
+        )
+        assert res_scratch_audit["returncode"] == 0, res_scratch_audit
+        assert len(res_scratch_audit["policy_reports"]) == 1, res_scratch_audit
+        assert len(res_scratch_audit["cmd_reports"]) == 0, res_scratch_audit[
+            "cmd_reports"
+        ]
+
+        # 12i. Native Buildah --cache-from / --cache-to syntax blocked by registries
+        res_native_cache = invoke(
+            root,
+            fake_dir,
+            "reg_native_cache_to_blocked",
+            ["build", "--cache-to", "evil.io/cache", "__CTX__"],
+            reg_cfg,
+            containerfile='FROM alpine:3.20\nCMD ["/bin/true"]\n',
+        )
+        assert res_native_cache["returncode"] == 1, res_native_cache
+        assert len(build_calls(res_native_cache)) == 0, res_native_cache["calls"]
 
     print("ALL PODMAN POLICY INTEGRATION TESTS PASSED")
 

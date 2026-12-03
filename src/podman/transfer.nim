@@ -85,7 +85,7 @@ proc preparePushAttestation() =
       return
   loadAttestation(forceLoad = true, withPrivateKey = true)
 
-proc scanPushImage(
+proc scanPushImage*(
     exe, image: string,
     cancellation: var Option[podman_types.ChildResult],
 ): Option[ChalkObj] =
@@ -232,7 +232,6 @@ proc runPodmanPush*(exe: string, route: podman_types.PodmanRoute): int =
     collectAfterPush = false
   try:
     try:
-      preparePushAttestation()
       let chalkOpt = scanPushImage(exe, route.image, cancellation)
       if cancellation.isSome():
         return cancellationExit(cancellation.get())
@@ -249,6 +248,7 @@ proc runPodmanPush*(exe: string, route: podman_types.PodmanRoute): int =
         chalk = chalkOpt.get()
         if podmanPolicyEnabled():
           evaluatePodmanPushPolicies(route, chalk)
+        preparePushAttestation()
         chalk.withErrorContext():
           # An externally supplied or modified mark may contain repository
           # fields from another publication. This push must report only what it

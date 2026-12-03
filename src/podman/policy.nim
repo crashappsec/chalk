@@ -14,6 +14,7 @@ import std/[
 ]
 import ".."/[
   collect,
+  policy/configuration,
   policy/engine,
   policy/summary,
   run_management,
@@ -25,12 +26,15 @@ import ".."/[
 import "../docker"/[
   dockerfile,
   ids,
+  image as docker_image,
   policy as docker_policy,
   policy_subjects,
 ]
+import "./binding"
 import "./chalk_platform"
 import "./notice"
 import "./report"
+import "./scan"
 import "./types" as podman_types
 
 export engine
@@ -144,9 +148,18 @@ proc resolvePolicyContainerfile*(spec: podman_types.PodmanBuildSpec): tuple[
   result.containerfilePath = candidate
   result.text = readFile(candidate)
 
+proc podmanTargetDockerPlatform(spec: podman_types.PodmanBuildSpec,
+                                target: Option[ChalkPlatform]): DockerPlatform =
+  if target.isSome():
+    return parseDockerPlatform($target.get())
+  if spec.requestedPlatform.isSome():
+    return parseDockerPlatform($spec.requestedPlatform.get())
+  return getSystemBuildPlatform()
+
 proc newPodmanPolicyInvocation*(spec: podman_types.PodmanBuildSpec,
                                 containerfileText: string,
-                                containerfilePath = ""): DockerInvocation =
+                                containerfilePath = "",
+                                target: Option[ChalkPlatform] = none(ChalkPlatform)): DockerInvocation =
   newPolicyBuildInvocation(
     dockerfileText = containerfileText,
     dockerfilePath = containerfilePath,
@@ -157,28 +170,92 @@ proc newPodmanPolicyInvocation*(spec: podman_types.PodmanBuildSpec,
     cacheFrom      = spec.cacheFrom,
     cacheTo        = spec.cacheTo,
     tags           = spec.tags,
+    targetPlatform = podmanTargetDockerPlatform(spec, target),
   )
+
+proc policyNeedsBaseDigest(): bool =
+  if con4mRuntime == nil:
+    return false
+  try:
+    for policy in policyConfigs():
+      if not policy.isEvaluated():
+        continue
+      selectPolicy(policy)
+      if policyBoolSetting(["golden_images", "enabled"], false):
+        for (kind, _) in policyPairsSetting(["golden_images", "allowed"]):
+          if kind == "digest":
+            return true
+  except CatchableError:
+    discard
+  finally:
+    selectPolicy(PolicyConfig())
+  return false
+
+proc pinPodmanBuildSectionBaseImages(ctx: DockerInvocation) =
+  if len(ctx.platforms) == 0:
+    return
+  for s in ctx.dfSections:
+    let base = ctx.getBaseDockerSection(s)
+    if s != base:
+      continue
+    if s.image.isPinned():
+      continue
+    if ctx.stageContext(s).isSome():
+      continue
+    try:
+      let
+        platforms = s.platformsOrDefault(ctx.platforms)
+        manifest  = docker_image.fetchManifestForImage(s.image, platforms)
+      s.image = manifest.asImage().withTag(s.image.tag)
+    except CatchableError:
+      trace("podman policy: could not pin " & $s.image & " due to: " & getCurrentExceptionMsg())
+
+proc addPodmanSbomScannerRef*(input: var PolicyInput,
+                              spec: podman_types.PodmanBuildSpec) =
+  if spec.sbom.scannerImage == "":
+    return
+  let img = parseImage(spec.sbom.scannerImage, defaultTag = "")
+  var digests: seq[string]
+  if img.digest != "":
+    digests.add(img.digest)
+  input.pullRefs.add(PolicySubject(
+    image:   img,
+    raw:     spec.sbom.scannerImage,
+    digests: digests,
+    source:  "sbom_scanner",
+  ))
 
 proc populatePodmanMarkPolicyMetadata*(spec: podman_types.PodmanBuildSpec,
                                        baseChalk: ChalkObj,
-                                       dict: ChalkDict) =
+                                       dict: ChalkDict,
+                                       target: Option[ChalkPlatform] = none(ChalkPlatform)) =
   ## Populate DOCKER_BASE_IMAGES, DOCKER_COPY_IMAGES, and
   ## DOCKER_ADDITIONAL_CONTEXTS into `dict` using the shared Docker formatters
   ## so `podman push` (and cross-engine `docker push`) can evaluate policy rules.
   if spec.extraContexts != nil and len(spec.extraContexts) > 0:
-    dict.setIfNeeded("DOCKER_ADDITIONAL_CONTEXTS", spec.extraContexts)
+    let sanitizedContexts = newOrderedTable[string, string]()
+    for k, v in spec.extraContexts:
+      sanitizedContexts[k] = sanitizeContextRef(v)
+    dict.setIfNeeded("DOCKER_ADDITIONAL_CONTEXTS", sanitizedContexts)
   if spec.containerfileText == "":
     return
   let ctx = newPodmanPolicyInvocation(
     spec,
     spec.containerfileText,
     spec.resolvedContainerfile,
+    target,
   )
-  if baseChalk != nil:
-    let targetSection = ctx.getTargetDockerSection()
-    if targetSection != nil:
-      let baseSection = ctx.getBaseDockerSection(targetSection)
-      if baseSection != nil:
+  let targetSection = ctx.getTargetDockerSection()
+  if targetSection != nil:
+    let baseSection = ctx.getBaseDockerSection(targetSection)
+    if baseSection != nil:
+      if baseSection.image.digest == "" and spec.startupPlan.isSome():
+        let b = spec.startupPlan.get().binding
+        if b.kind == bbRegistryDigest:
+          let pinned = parseImage(b.reference, defaultTag = "")
+          if pinned.digest != "":
+            baseSection.image.digest = pinned.digest
+      if baseChalk != nil:
         if "_IMAGE_CONFIG_DIGEST" notin baseChalk.collectedData:
           let digest = baseChalk.imageId.extractDockerHash()
           if digest != "":
@@ -202,14 +279,14 @@ proc addPodmanPolicyContexts*(input: var PolicyInput,
   elif spec.contextArg == "-":
     input.contextErrors.add(contextError("the build context from stdin", "-"))
   else:
-    input.contextErrors.add(contextError("the build context", spec.contextArg))
+    input.contextErrors.add(contextError("the build context", sanitizeContextRef(spec.contextArg)))
   if spec.extraContexts != nil:
     for name, value in spec.extraContexts:
       if value.isImageContext():
         continue
       let dir = value.localDir()
       if dir == "":
-        input.contextErrors.add(contextError("the build context " & name, value))
+        input.contextErrors.add(contextError("the build context " & name, sanitizeContextRef(value)))
       elif dir notin input.contextDirs:
         input.contextDirs.add(dir)
 
@@ -234,31 +311,17 @@ proc evaluatePodmanBuildPolicies*(spec: podman_types.PodmanBuildSpec,
       resolvedContextDir = spec.contextArg.localDir()
 
   let build = podmanBuildInfo(spec, target, resolvedDfPath)
+  let needsBaseDigest = policyNeedsBaseDigest()
   let collect = proc(): PolicyInput =
     if resolveErr != "":
       raise newException(ValueError, resolveErr)
-    try:
-      let ctx = newPodmanPolicyInvocation(spec, resolvedDfText, resolvedDfPath)
-      result = ctx.buildSubjects(allStages = allStages)
-      result.addPullRefs(ctx)
-      result.addCommandInput("build", ctx.buildPushTargets())
-    except CatchableError:
-      result = PolicyInput()
-      result.errors.add(collectionError("could not collect policy subjects: " &
-                                        getCurrentExceptionMsg()))
-    if result.command == "":
-      # Still honor --cache-to push targets even if Containerfile parsing failed.
-      let fallbackCtx = DockerInvocation(
-        cmd:            DockerCmd.build,
-        foundCacheFrom: spec.cacheFrom,
-        foundCacheTo:   spec.cacheTo,
-        foundBuildArgs: newTable[string, string](),
-      )
-      if spec.buildArgs != nil:
-        for k, v in spec.buildArgs:
-          fallbackCtx.foundBuildArgs[k] = v
-      result.addPullRefs(fallbackCtx)
-      result.addCommandInput("build", fallbackCtx.buildPushTargets())
+    let ctx = newPodmanPolicyInvocation(spec, resolvedDfText, resolvedDfPath, target)
+    if needsBaseDigest:
+      ctx.pinPodmanBuildSectionBaseImages()
+    result = ctx.buildSubjects(allStages = allStages)
+    result.addPullRefs(ctx)
+    result.addPodmanSbomScannerRef(spec)
+    result.addCommandInput("build", ctx.buildPushTargets())
     result.preferContainerignore = true
     result.host = hostInfo.copy()
 
@@ -270,14 +333,20 @@ proc evaluatePodmanBuildPolicies*(spec: podman_types.PodmanBuildSpec,
 
   evaluatePolicies(build, collect, podmanBuildRepoResolver(spec.contextArg), collectContext)
 
+proc normalizePodmanPushTargets*(route: podman_types.PodmanRoute): seq[string] =
+  let rawTarget = route.destination.get(route.image)
+  let regTarget = registryPushReference(rawTarget)
+  if regTarget != "":
+    result.add(regTarget)
+
 proc evaluatePodmanPushPolicies*(route: podman_types.PodmanRoute, chalk: ChalkObj) =
   if not podmanPolicyEnabled():
     return
-  let pushTarget = route.destination.get(route.image)
+  let pushTargets = normalizePodmanPushTargets(route)
   let build = podmanPushInfo(route)
   let collect = proc(): PolicyInput =
     result = pushInput(chalk, route.image)
-    result.addCommandInput("push", @[pushTarget])
+    result.addCommandInput("push", pushTargets)
     result.preferContainerignore = true
     if chalk != nil and chalk.extract != nil:
       result.pushMarks.add(chalk.extract)
@@ -332,7 +401,7 @@ proc flushPodmanPolicyBeforePassThrough*(reportArgs: seq[string],
   try:
     if "_POLICY_RESULTS" notin subscribedKeys:
       initCollection(collectHost = false)
-    doPodmanReporting(reportArgs, confidentialArgs, "report", quietOutput)
+    doPodmanPolicyOnlyReporting(reportArgs, confidentialArgs, quietOutput)
   except CatchableError:
     error("podman policy: reporting before passthrough failed: " &
           getCurrentExceptionMsg())

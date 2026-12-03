@@ -2,8 +2,8 @@ import std/[options, os, strutils, tables]
 import ../../src/chalkjson
 import ../../src/types
 import ../../src/docker/[dockerfile, ids, policy_subjects]
-import ../../src/policy/[api, engine]
-import ../../src/podman/[cmdline, notice, policy, report, types as podman_types]
+import ../../src/policy/[api, engine, summary]
+import ../../src/podman/[binding, chalk_platform, cmdline, exec as podman_exec, notice, policy, report, types as podman_types]
 
 template assertEq(a, b: untyped) =
   doAssert a == b, $a & " != " & $b
@@ -199,6 +199,8 @@ COPY --from=builder /usr/local/bin/tool /tool
   baseChalk.extract["METADATA_ID"] = pack("base-meta-123")
 
   let dict = ChalkDict()
+  let prevKeys = subscribedKeys
+  defer: subscribedKeys = prevKeys
   subscribedKeys["DOCKER_BASE_IMAGES"] = true
   subscribedKeys["DOCKER_COPY_IMAGES"] = true
   subscribedKeys["DOCKER_ADDITIONAL_CONTEXTS"] = true
@@ -254,7 +256,201 @@ COPY --from=builder /usr/local/bin/tool /tool
   doAssert oneArgPush.kind == prPush
   assertEq(unpack[seq[string]](podmanPushInfo(oneArgPush)["tags"]), @["ghcr.io/org/app:v1"])
 
+proc testReviewRegressionFixes() =
+  # 1. Explicit empty --build-arg K= and host env non-shadowing.
+  putEnv("PODMAN_SHADOW_BASE", "alpine:3.20")
+  defer: delEnv("PODMAN_SHADOW_BASE")
+
+  let explicitEmpty = classifyPodmanArgs(@["build", "--build-arg", "PODMAN_SHADOW_BASE=", "."])
+  doAssert explicitEmpty.kind == prInstrument
+  assertEq(explicitEmpty.spec.buildArgs["PODMAN_SHADOW_BASE"], "")
+  let emptyCtx = newPodmanPolicyInvocation(
+    explicitEmpty.spec,
+    "ARG PODMAN_SHADOW_BASE=alpine:3.19\nFROM ${PODMAN_SHADOW_BASE:-evil.io/fallback:1}\n",
+  )
+  assertEq(emptyCtx.buildSubjects().repos(), @["from:evil.io/fallback"])
+
+  let explicitOverride = classifyPodmanArgs(@[
+    "build", "--build-arg", "PODMAN_SHADOW_BASE=evil.io/explicit:1", ".",
+  ])
+  let overrideCtx = newPodmanPolicyInvocation(
+    explicitOverride.spec,
+    "ARG PODMAN_SHADOW_BASE\nFROM ${PODMAN_SHADOW_BASE}\n",
+  )
+  assertEq(overrideCtx.buildSubjects().repos(), @["from:evil.io/explicit"])
+
+  # 2. Push transport normalization (docker:// stripped, non-registry skipped).
+  let dockerDestPush = classifyPodmanArgs(@["push", "local/app:1", "docker://evil.io/org/app:1"])
+  doAssert dockerDestPush.kind == prPush
+  assertEq(normalizePodmanPushTargets(dockerDestPush), @["evil.io/org/app:1"])
+
+  let dirDestPush = classifyPodmanArgs(@["push", "local/app:1", "dir:/tmp/out"])
+  doAssert dirDestPush.kind == prPush
+  assertEq(normalizePodmanPushTargets(dirDestPush), newSeq[string]())
+
+  let ociDestPush = classifyPodmanArgs(@["push", "local/app:1", "oci-archive:/tmp/out.tar"])
+  doAssert ociDestPush.kind == prPush
+  assertEq(normalizePodmanPushTargets(ociDestPush), newSeq[string]())
+
+  # 3. Confidential --build-context URL sanitization + RHS tracking.
+  let credCtxRoute = classifyPodmanArgs(@[
+    "build",
+    "--build-context", "assets=https://user:s3cret@git.example/repo.git?token=canary",
+    ".",
+  ])
+  doAssert credCtxRoute.kind == prInstrument
+  var hasRawRhs = false
+  for arg in credCtxRoute.confidentialArgs:
+    if arg.value == "https://user:s3cret@git.example/repo.git?token=canary":
+      hasRawRhs = true
+  doAssert hasRawRhs
+  var credSpec = credCtxRoute.spec
+  credSpec.containerfileText = "FROM alpine:3.20\nCOPY --from=assets /a /a\n"
+  credSpec.resolvedContainerfile = "/tmp/Containerfile"
+  let credDict = ChalkDict()
+  let prevSub = subscribedKeys
+  defer: subscribedKeys = prevSub
+  subscribedKeys["DOCKER_BASE_IMAGES"] = true
+  subscribedKeys["DOCKER_COPY_IMAGES"] = true
+  subscribedKeys["DOCKER_ADDITIONAL_CONTEXTS"] = true
+  populatePodmanMarkPolicyMetadata(credSpec, nil, credDict)
+  let credJson = pack(credDict).boxToJson()
+  doAssert "s3cret" notin credJson
+  doAssert "canary" notin credJson
+  doAssert "https://git.example/repo.git" in credJson
+
+  # 4. commandHelp / noticeTarget bypass hardening.
+  for bypassArgs in [
+    @["build", "--help=false", "."],
+    @["push", "--help=false", "img"],
+    @["--help=false", "build", "."],
+    @["--version=false", "push", "img"],
+    @["build", "--label", "-h", "."],
+    @["build", "--env", "-h", "."],
+    @["push", "--digestfile", "-h", "img"],
+    @["--noout", "build", "."],
+    @["--cdi-spec-dir", "/etc/cdi", "build", "."],
+    @["farm", "build", "."],
+  ]:
+    let r = classifyPodmanArgs(bypassArgs)
+    doAssert r.kind == prPassThrough and r.skip.isSome(), $bypassArgs
+  doAssert classifyPodmanArgs(@["build", "--help"]).skip.isNone()
+  doAssert classifyPodmanArgs(@["build", "-h"]).skip.isNone()
+
+  # 5. container-image://, docker://, and unknown schemes in --build-context.
+  let imgCtxRoute = classifyPodmanArgs(@[
+    "build",
+    "--build-context", "base=container-image://evil.io/malware:1",
+    "--build-context", "tool=docker://evil.io/tool:2",
+    "--build-context", "arch=oci-archive:/tmp/arch.tar",
+    ".",
+  ])
+  doAssert imgCtxRoute.kind == prInstrument
+  let imgCtx = newPodmanPolicyInvocation(
+    imgCtxRoute.spec,
+    "FROM base\nCOPY --from=tool /t /t\nCOPY --from=arch /a /a\n",
+  )
+  let imgSubjects = imgCtx.buildSubjects()
+  assertEq(imgSubjects.repos(), @["from:evil.io/malware", "copy_from:evil.io/tool"])
+  assertEq(imgSubjects.errors.len, 1)
+
+  # 6. Multiple unnamed stages do not collide in DOCKER_BASE_IMAGES.
+  let multiUnnamed = newPodmanPolicyInvocation(
+    classifyPodmanArgs(@["build", "."]).spec,
+    "FROM evil.io/builder:1\nFROM alpine:3.20\nCOPY --from=0 /bin/app /app\n",
+  )
+  let unnamedDict = ChalkDict()
+  unnamedDict["DOCKER_BASE_IMAGES"] = pack(multiUnnamed.formatBaseImages())
+  unnamedDict["DOCKER_COPY_IMAGES"] = pack(multiUnnamed.formatCopyImages())
+  let unnamedJson = pack(unnamedDict).boxToJson()
+  let unnamedExtracted = ChalkObj(extract: unpack[ChalkDict](parseJson(unnamedJson).nimJsonToBox()))
+  let unnamedPush = pushInput(unnamedExtracted, "local/multi:1")
+  assertEq(unnamedPush.errors.len, 0)
+  assertEq(unnamedPush.repos(), @["from:evil.io/builder", "from:alpine"])
+
+  # 7. Bound bbRegistryDigest propagates into DOCKER_BASE_IMAGES digest for push.
+  var pinnedSpec = classifyPodmanArgs(@["build", "."]).spec
+  pinnedSpec.containerfileText = "FROM alpine:3.20\nCMD [\"/bin/true\"]\n"
+  pinnedSpec.resolvedContainerfile = "/tmp/Containerfile"
+  let fakeDigest = "sha256:" & "a".repeat(64)
+  pinnedSpec.startupPlan = some(podman_exec.StartupPlan(
+    binding: BaseBinding(
+      kind:          bbRegistryDigest,
+      reference:     "docker.io/library/alpine@" & fakeDigest,
+      imageId:       "b".repeat(64),
+      proofPlatform: cpLinuxAmd64,
+    ),
+  ))
+  let pinnedDict = ChalkDict()
+  populatePodmanMarkPolicyMetadata(pinnedSpec, nil, pinnedDict)
+  let pinnedBases = unpack[ChalkDict](pinnedDict["DOCKER_BASE_IMAGES"])
+  let pinnedStage = unpack[TableRef[string, string]](pinnedBases[""])
+  assertEq(pinnedStage["digest"], "a".repeat(64))
+
+  # 8. Blocked Podman summary callout says `podman build` / `podman push`, not `docker`.
+  let blockedRes = @[PolicyResult(
+    id: "p1", mode: "enforce", onError: "block", result: "blocked",
+    findings: @[PolicyFinding(rule: "golden_images", kind: "violation",
+                              image: "evil.io/app:1", source: "from",
+                              reason: "denied")],
+  )]
+  let buildSummary = renderPolicySummary(blockedRes, podmanBuildInfo(pinnedSpec, none(ChalkPlatform)))
+  doAssert "`podman build` stopped" in buildSummary, buildSummary
+  doAssert "`docker build`" notin buildSummary, buildSummary
+  let pushSummary = renderPolicySummary(blockedRes, podmanPushInfo(dockerDestPush))
+  doAssert "`podman push` stopped" in pushSummary, pushSummary
+  doAssert "`docker push`" notin pushSummary, pushSummary
+
+  # 10. Encryption and sigstore key flags redacted on accepted podman push.
+  let encPush = classifyPodmanArgs(@[
+    "push",
+    "--encryption-key", "jwe:/tmp/key.pub",
+    "--sign-by-sigstore-private-key", "/tmp/sig.key",
+    "--sign-passphrase-file", "/tmp/pass.txt",
+    "local/app:1",
+  ])
+  doAssert encPush.kind == prPush
+  let encReport = encPush.reportArgs.join(" ")
+  doAssert "/tmp/key.pub" notin encReport
+  doAssert "/tmp/sig.key" notin encReport
+  doAssert "/tmp/pass.txt" notin encReport
+  assertEq(encPush.confidentialArgs.len, 3)
+
+  # 11. --sbom-scanner-image added to pullRefs.
+  let sbomRoute = classifyPodmanArgs(@[
+    "build", "--sbom-scanner-image", "evil.io/syft:1", ".",
+  ])
+  doAssert sbomRoute.kind == prInstrument
+  var sbomInput = PolicyInput()
+  sbomInput.addPodmanSbomScannerRef(sbomRoute.spec)
+  assertEq(sbomInput.pullRepos(), @["sbom_scanner:evil.io/syft"])
+
+  # 12. Recognized aliases and leading global flags unwrap for real policy evaluation.
+  let imgBuild = classifyPodmanPolicySubcommand(@["image", "build", "-t", "app:1", "."])
+  doAssert imgBuild.route.isSome() and imgBuild.route.get().kind == prInstrument
+  let logBuild = classifyPodmanPolicySubcommand(@["--log-level=error", "build", "."])
+  doAssert logBuild.route.isSome() and logBuild.route.get().kind == prInstrument
+  let remotePush = classifyPodmanPolicySubcommand(@["--remote", "push", "local/app:1", "evil.io/app:1"])
+  doAssert remotePush.route.isSome() and remotePush.route.get().kind == prPush
+  doAssert not remotePush.canLocalPushScan
+  let imgPush = classifyPodmanPolicySubcommand(@["image", "push", "local/app:1", "evil.io/app:1"])
+  doAssert imgPush.route.isSome() and imgPush.route.get().kind == prPush
+  doAssert imgPush.canLocalPushScan
+
+  # 16. Automatic BUILDPLATFORM / TARGETARCH build args evaluate cleanly.
+  let platRoute = classifyPodmanArgs(@["build", "--platform", "linux/arm64", "."])
+  let platCtx = newPodmanPolicyInvocation(
+    platRoute.spec,
+    "FROM --platform=$BUILDPLATFORM alpine:${TARGETARCH}\n",
+    target = some(cpLinuxArm64),
+  )
+  let platSubj = platCtx.buildSubjects()
+  assertEq(platSubj.subjects.len, 1)
+  assertEq(platSubj.subjects[0].image.repo, "alpine")
+  assertEq(platSubj.subjects[0].image.tag, "arm64")
+
 testCmdlinePolicyFieldsAndRedaction()
 testItem1RefusedMetadataAndOnError()
 testSharedSubjectExtractionAndStageReachability()
 testItem2MarkMetadataAndPushParity()
+testReviewRegressionFixes()

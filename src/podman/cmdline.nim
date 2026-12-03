@@ -11,24 +11,30 @@ import std/[
   strutils,
   tables,
 ]
+import "../docker"/dockerfile
 import "./notice"
 import "./report"
 import "./chalk_platform"
 import "./types"
 
 type NoticeTarget = object
-  operation:   PodmanOperation
-  leadingFlag: Option[SafeFlagName]
+  operation:        PodmanOperation
+  leadingFlag:      Option[SafeFlagName]
+  argStart:         int
+  canLocalPushScan: bool
 
 const
   podmanGlobalBooleanFlags = [
     "-r",
     "--remote",
+    "--noout",
     "--syslog",
     "--transient-store",
   ]
   podmanGlobalValueFlags = [
+    "--cdi-spec-dir",
     "--cgroup-manager",
+    "--cni-config-dir",
     "--config",
     "--conmon",
     "--connection",
@@ -43,9 +49,11 @@ const
     "--network-config-dir",
     "--out",
     "--root",
+    "--rootless-cni-sync-timeout",
     "--runroot",
     "--runtime",
     "--runtime-flag",
+    "--seccomp-policy",
     "--ssh",
     "--storage-driver",
     "--storage-opt",
@@ -56,34 +64,68 @@ const
     "--url",
     "--volumepath",
   ]
+  podmanStoreOrRemoteFlags = [
+    "-r",
+    "--remote",
+    "-c",
+    "--connection",
+    "--url",
+    "--root",
+    "--runroot",
+    "--imagestore",
+    "--storage-driver",
+    "--storage-opt",
+  ]
 
-proc commandHelp(args: seq[string], start: int): bool =
-  for i in start ..< len(args):
-    if args[i] == "--":
-      return false
-    if args[i] in ["-h", "--help"] or args[i].startsWith("--help="):
-      return true
+proc isExplicitFalseBool(value: string): bool =
+  value in ["0", "f", "F", "false", "FALSE", "False"]
+
+proc isTrueBoolFlag(cur, flag: string): bool =
+  if cur == flag:
+    return true
+  let prefix = flag & "="
+  if cur.startsWith(prefix):
+    return not isExplicitFalseBool(cur[len(prefix) .. ^1])
   return false
+
+proc commandHelp(args: seq[string], start: int,
+                 operation: PodmanOperation): bool
 
 proc rememberLeadingFlag(target: var Option[SafeFlagName], raw: string) =
   if target.isNone():
     target = safeFlagName(raw)
 
+proc isStoreOrRemoteFlag(cur: string): bool =
+  for flag in podmanStoreOrRemoteFlags:
+    if cur == flag or cur.startsWith(flag & "=") or
+       (flag == "-c" and cur.startsWith("-c") and len(cur) > 2):
+      return true
+  return false
+
 proc noticeTarget(args: seq[string]): Option[NoticeTarget] =
   var
-    i           = 0
-    leadingFlag = none(SafeFlagName)
+    i                = 0
+    leadingFlag      = none(SafeFlagName)
+    canLocalPushScan = true
   while i < len(args) and args[i].startsWith("-") and args[i] != "-":
     let cur = args[i]
-    if cur in ["-h", "--help", "-v", "--version"] or
-        cur.startsWith("--help=") or cur.startsWith("--version="):
+    if cur in ["-h", "-v"] or isTrueBoolFlag(cur, "--help") or
+        isTrueBoolFlag(cur, "--version"):
       return none(NoticeTarget)
+    if cur.startsWith("--help=") or cur.startsWith("--version="):
+      # Cobra/pflag treats --help=false / --version=false as disabling help
+      # and proceeds to execute the subcommand; do not skip policy evaluation.
+      leadingFlag.rememberLeadingFlag(cur)
+      i += 1
+      continue
     if cur == "--":
       return none(NoticeTarget)
     var matched = false
     for flag in podmanGlobalBooleanFlags:
       if cur == flag or cur.startsWith(flag & "="):
         leadingFlag.rememberLeadingFlag(cur)
+        if isStoreOrRemoteFlag(cur):
+          canLocalPushScan = false
         i += 1
         matched = true
         break
@@ -94,11 +136,15 @@ proc noticeTarget(args: seq[string]): Option[NoticeTarget] =
         if i + 1 >= len(args):
           return none(NoticeTarget)
         leadingFlag.rememberLeadingFlag(cur)
+        if isStoreOrRemoteFlag(cur):
+          canLocalPushScan = false
         i += 2
         matched = true
         break
       if cur.startsWith(flag & "="):
         leadingFlag.rememberLeadingFlag(cur)
+        if isStoreOrRemoteFlag(cur):
+          canLocalPushScan = false
         i += 1
         matched = true
         break
@@ -108,10 +154,12 @@ proc noticeTarget(args: seq[string]): Option[NoticeTarget] =
       if i + 1 >= len(args):
         return none(NoticeTarget)
       leadingFlag.rememberLeadingFlag(cur)
+      canLocalPushScan = false
       i += 2
       continue
     if cur.startsWith("-c") and len(cur) > 2:
       leadingFlag.rememberLeadingFlag(cur)
+      canLocalPushScan = false
       i += 1
       continue
     return none(NoticeTarget)
@@ -139,14 +187,21 @@ proc noticeTarget(args: seq[string]): Option[NoticeTarget] =
       return none(NoticeTarget)
     operation = some(poBuild)
     argStart = i + 2
+  of "farm":
+    if i + 1 >= len(args) or args[i + 1] != "build":
+      return none(NoticeTarget)
+    operation = some(poBuild)
+    argStart = i + 2
   else:
     return none(NoticeTarget)
 
-  if commandHelp(args, argStart):
+  if commandHelp(args, argStart, operation.get()):
     return none(NoticeTarget)
   return some(NoticeTarget(
-    operation:   operation.get(),
-    leadingFlag: leadingFlag,
+    operation:        operation.get(),
+    leadingFlag:      leadingFlag,
+    argStart:         argStart,
+    canLocalPushScan: canLocalPushScan,
   ))
 
 const fallbackConfidentialFlags = [
@@ -159,6 +214,8 @@ const fallbackConfidentialFlags = [
   "--creds",
   "--decryption-key",
   "--encryption-key",
+  "--sign-by-sigstore-private-key",
+  "--sign-passphrase-file",
   "--cert-dir",
 ]
 
@@ -177,10 +234,20 @@ proc redactFallbackArgs(args: seq[string]): tuple[
       let prefix = flag & "="
       if cur == flag:
         if i + 1 < len(args) and args[i + 1] != "--":
+          let val = args[i + 1]
           result.confidentialArgs.add(PodmanConfidentialArg(
             flag: flag,
-            value: args[i + 1],
+            value: val,
           ))
+          if flag == "--build-context":
+            let eq = val.find('=')
+            if eq > 0 and eq < len(val) - 1:
+              let rhs = val[eq + 1 .. ^1]
+              if rhs != sanitizeContextRef(rhs):
+                result.confidentialArgs.add(PodmanConfidentialArg(
+                  flag: flag,
+                  value: rhs,
+                ))
           result.reportArgs[i + 1] = redactedArgText
           i += 2
           handled = true
@@ -192,6 +259,15 @@ proc redactFallbackArgs(args: seq[string]): tuple[
             flag: flag,
             value: value,
           ))
+          if flag == "--build-context":
+            let eq = value.find('=')
+            if eq > 0 and eq < len(value) - 1:
+              let rhs = value[eq + 1 .. ^1]
+              if rhs != sanitizeContextRef(rhs):
+                result.confidentialArgs.add(PodmanConfidentialArg(
+                  flag: flag,
+                  value: rhs,
+                ))
           result.reportArgs[i] = prefix & redactedArgText
         i += 1
         handled = true
@@ -498,7 +574,7 @@ const transferFlags = [
   TransferFlagSpec(names: @["--encrypt-layer"], operations: {prPush},
                    arity: tfaValue, role: tfrForward),
   TransferFlagSpec(names: @["--encryption-key"], operations: {prPush},
-                   arity: tfaValue, role: tfrForward),
+                   arity: tfaValue, role: tfrConfidential),
   TransferFlagSpec(names: @["--force-compression"], operations: {prPush},
                    arity: tfaBoolean, role: tfrForward),
   TransferFlagSpec(names: @["-f", "--format"], operations: {prPush},
@@ -510,12 +586,43 @@ const transferFlags = [
   TransferFlagSpec(names: @["--sign-by-sigstore"], operations: {prPush},
                    arity: tfaValue, role: tfrForward),
   TransferFlagSpec(names: @["--sign-by-sigstore-private-key"],
-                   operations: {prPush}, arity: tfaValue, role: tfrForward),
+                   operations: {prPush}, arity: tfaValue, role: tfrConfidential),
   TransferFlagSpec(names: @["--sign-by-sq-fingerprint"], operations: {prPush},
                    arity: tfaValue, role: tfrForward),
   TransferFlagSpec(names: @["--sign-passphrase-file"], operations: {prPush},
-                   arity: tfaValue, role: tfrForward),
+                   arity: tfaValue, role: tfrConfidential),
 ]
+
+proc subcommandTakesValue(flag: string, operation: PodmanOperation): bool =
+  case operation
+  of poBuild:
+    for spec in buildFlags:
+      if spec.arity == bfaValue and flag in spec.names:
+        return true
+  of poPush, poPull:
+    let routeKind = if operation == poPush: prPush else: prPull
+    for spec in transferFlags:
+      if routeKind in spec.operations and spec.arity == tfaValue and
+          flag in spec.names:
+        return true
+  return false
+
+proc commandHelp(args: seq[string], start: int,
+                 operation: PodmanOperation): bool =
+  var i = start
+  while i < len(args):
+    let cur = args[i]
+    if cur == "--":
+      return false
+    if cur == "-h" or isTrueBoolFlag(cur, "--help"):
+      return true
+    if subcommandTakesValue(cur, operation):
+      # Skip the flag's operand so values like `--label -h` or
+      # `--digestfile -h` are not mistaken for help flags.
+      i += 2
+      continue
+    i += 1
+  return false
 
 proc canonicalTransferFlag(spec: TransferFlagSpec): string =
   for name in spec.names:
@@ -710,8 +817,6 @@ proc classifyPodmanArgs*(args: seq[string]): PodmanRoute =
           elif eq < 0:
             if existsEnv(value):
               buildArgs[value] = getEnv(value)
-            else:
-              buildArgs[value] = ""
         redactValue(matched.valueIndex, matched.equalsPrefix,
                     matched.flagName, value)
       of bfrFile:
@@ -748,9 +853,17 @@ proc classifyPodmanArgs*(args: seq[string]): PodmanRoute =
           return passThrough(args, invalidFlagReason("--build-context"))
         contextNames.add(contextName)
         let eq = value.find('=')
-        extraContexts[contextName] = value[eq + 1 .. ^1]
+        let rhs = value[eq + 1 .. ^1]
+        extraContexts[contextName] = rhs
         redactValue(matched.valueIndex, matched.equalsPrefix,
                     matched.flagName, value)
+        if rhs != "" and rhs != sanitizeContextRef(rhs):
+          # Also track credentialed/query-bearing RHS values separately so
+          # retained state redaction catches decoded URLs without `name=`.
+          confidentialArgs.add(PodmanConfidentialArg(
+            flag:  matched.flagName,
+            value: rhs,
+          ))
       of bfrTarget:
         if targetSeen or value == "":
           return passThrough(args, invalidFlagReason("--target"))
@@ -849,3 +962,32 @@ proc classifyPodmanArgs*(args: seq[string]): PodmanRoute =
       authfile:           authfile,
     ),
   )
+
+proc classifyPodmanPolicySubcommand*(args: seq[string]): tuple[
+    route: Option[PodmanRoute],
+    canLocalPushScan: bool,
+  ] =
+  ## For passthrough Podman invocations with supported leading global flags or
+  ## recognized aliases (`podman image build`, `podman image push`,
+  ## `podman buildx build`, `podman --log-level=error build`,
+  ## `podman --remote build`, etc.), strip the prefix and classify the inner
+  ## `build` or `push` subcommand so policy evaluation inspects real subjects
+  ## and registry targets instead of falling back to a generic collection error.
+  let targetOpt = noticeTarget(args)
+  if targetOpt.isNone():
+    return (none(PodmanRoute), false)
+  let target = targetOpt.get()
+  if target.operation notin {poBuild, poPush}:
+    return (none(PodmanRoute), false)
+  if target.argStart >= 2 and args[target.argStart - 2] == "farm":
+    return (none(PodmanRoute), false)
+  let opName = if target.operation == poBuild: "build" else: "push"
+  var normalized = @[opName]
+  if target.argStart < len(args):
+    normalized.add(args[target.argStart .. ^1])
+  if normalized == args:
+    return (none(PodmanRoute), false)
+  let inner = classifyPodmanArgs(normalized)
+  if inner.kind in {prInstrument, prPush}:
+    return (some(inner), target.canLocalPushScan)
+  return (none(PodmanRoute), false)

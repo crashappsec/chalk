@@ -48,10 +48,21 @@ Docker, with the following contract and remaining limitations:
   Chalk decides whether to instrument or pass through. Enforcing violations exit
   `1` without launching `podman`; passing and observe-mode builds flush policy
   reports and `GITHUB_STEP_SUMMARY` before handing off to native `podman build`.
-- **Unrecognized build or push forms:** When an enforcing policy is active and a
-  `podman build` or `podman push` invocation cannot be parsed (for example,
-  unrecognized flags or `-f -`), Chalk evaluates the failure under
-  `policy.on_error` rather than silently bypassing enforcement.
+- **Unrecognized build or push forms and non-local contexts:** When an
+  enforcing policy is active and a `podman build` or `podman push` invocation
+  cannot be parsed (for example, unrecognized flags, `-f -`, `podman farm build`,
+  or non-local build contexts such as `https://`, `git@`, or `-`), Chalk
+  evaluates the failure under `policy.on_error` rather than silently bypassing
+  enforcement. Recognized aliases (`podman image build`, `podman image push`,
+  `podman buildx build`) and supported leading global flags evaluate the inner
+  build or push policy before passing through to native `podman`.
+- **Base-image manifest digest pinning:** When an active policy includes
+  digest-based `golden_images` rules, Chalk resolves registry manifest digests
+  for unpinned `FROM` images before evaluation; instrumented builds also
+  propagate the bound root base image's registry digest into `DOCKER_BASE_IMAGES`
+  for subsequent `podman push` checks. Non-root stages in multi-stage builds
+  only record registry digests when pinned in the Containerfile or resolved
+  during build policy evaluation.
 - **Out-of-scope commands (follow-up):** `podman manifest push` and direct
   `buildah bud` invocations are not yet policy-gated.
 - **Redbox / DNS policies:** Policy-controlled Redbox DNS modes (`enable` /

@@ -93,7 +93,8 @@ proc repoPathResolver*(): proc(dir: string): Option[string] =
 
 proc isImageContext*(value: string): bool =
   ## named contexts that are images or other stages, which image rules check
-  value.startsWith("docker-image://") or value.startsWith("oci-layout://") or
+  value.startsWith("docker-image://") or value.startsWith("container-image://") or
+    value.startsWith("docker://") or value.startsWith("oci-layout://") or
     value.startsWith("target:")
 
 proc localDir*(path: string): string =

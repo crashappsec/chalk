@@ -259,6 +259,21 @@ proc doPolicySummary() =
   except CatchableError:
     warn("policy: could not write the GitHub step summary: " & getCurrentExceptionMsg())
 
+proc doPolicyOnlyReporting*(reportStdoutToStderr = false) =
+  ## Publish only the `"policy"` topic report and write `GITHUB_STEP_SUMMARY`,
+  ## without emitting a command `"report"` or custom reports. Used before
+  ## passthrough `execve` hand-offs where the wrapped command has not run yet.
+  let redirects =
+    if reportStdoutToStderr: redirectReportStdout("policy")
+    else:                    @[]
+  try:
+    if not inSubscan():
+      collectRunTimeHostInfo()
+      doPolicyReporting()
+      doPolicySummary()
+  finally:
+    restoreReportSinks(redirects)
+
 proc doReportingImpl(
     topic                = "report",
     clearState           = false,
