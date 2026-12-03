@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end integration tests for Podman build & push policy parity (Phase 2b Items 1 & 2)."""
+
 import json
 import os
 from pathlib import Path
@@ -7,7 +8,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-
 
 BINARY = Path(sys.argv[1]).resolve()
 
@@ -38,12 +38,14 @@ import sys
 argv = sys.argv[1:]
 record = {"argv": argv}
 
-if argv and argv[0] == "build" and "--build-context" in argv:
-    idx = argv.index("--build-context")
-    assets = Path(argv[idx + 1].split("=", 1)[1])
-    chalk_json = assets / "chalk.json"
-    if chalk_json.is_file():
-        record["chalk_json"] = json.loads(chalk_json.read_text())
+if argv and argv[0] == "build":
+    for idx, tok in enumerate(argv):
+        if tok == "--build-context" and idx + 1 < len(argv):
+            val = argv[idx + 1].split("=", 1)[1]
+            chalk_json = Path(val) / "chalk.json"
+            if chalk_json.is_file():
+                record["chalk_json"] = json.loads(chalk_json.read_text())
+                break
 
 with open(os.environ["PODMAN_POLICY_CALLS"], "a", encoding="utf-8") as stream:
     stream.write(json.dumps(record) + "\n")
@@ -69,8 +71,8 @@ if argv[:2] == ["image", "inspect"]:
     print(json.dumps([{
         "Id": "sha256:" + "a" * 64,
         "Digest": "sha256:" + "b" * 64,
-        "RepoTags": ["local/app:1"],
-        "RepoDigests": [],
+        "RepoTags": ["local/app:1", "docker.io/library/alpine:3.20"],
+        "RepoDigests": ["docker.io/library/alpine@sha256:" + "b" * 64],
         "Os": "linux",
         "Architecture": os.environ["PODMAN_POLICY_ARCH"],
         "Config": {
@@ -181,8 +183,7 @@ def invoke(
         "}\n"
         'subscribe("policy", "test_policy_sink")\n'
         'subscribe("report", "test_cmd_sink")\n'
-        'subscribe("fail", "test_cmd_sink")\n'
-        + config_text,
+        'subscribe("fail", "test_cmd_sink")\n' + config_text,
         encoding="utf-8",
     )
 
@@ -248,7 +249,9 @@ def push_calls(res: dict) -> list[dict]:
     return [c for c in res["calls"] if c["argv"] and c["argv"][0] == "push"]
 
 
-def golden_policy(mode: str = "enforce", on_error: str = "block", extra: str = "") -> str:
+def golden_policy(
+    mode: str = "enforce", on_error: str = "block", extra: str = ""
+) -> str:
     return (
         "policy {\n"
         f'  mode: "{mode}"\n'
@@ -258,8 +261,7 @@ def golden_policy(mode: str = "enforce", on_error: str = "block", extra: str = "
         '    allowed: [("glob", "docker.io/library/alpine:*"), ("glob", "gcr.io/distroless/*")]\n'
         '    message: "Use an approved golden image"\n'
         "  }\n"
-        "}\n"
-        + extra
+        "}\n" + extra
     )
 
 
@@ -298,7 +300,7 @@ def run_all() -> None:
             "observe_violation",
             ["build", "-t", "local/app:1", "__CTX__"],
             golden_policy(mode="audit"),
-            containerfile="FROM evil-registry.io/ubuntu:22.04\nCMD [\"/bin/true\"]\n",
+            containerfile='FROM evil-registry.io/ubuntu:22.04\nCMD ["/bin/true"]\n',
         )
         assert res["returncode"] == 0, res
         assert len(build_calls(res)) == 1, res["calls"]
@@ -313,7 +315,7 @@ def run_all() -> None:
             "enforce_golden_block",
             ["build", "-t", "local/app:1", "__CTX__"],
             golden_policy(mode="enforce"),
-            containerfile="FROM evil-registry.io/ubuntu:22.04\nCMD [\"/bin/true\"]\n",
+            containerfile='FROM evil-registry.io/ubuntu:22.04\nCMD ["/bin/true"]\n',
         )
         assert res["returncode"] == 1, res
         assert len(build_calls(res)) == 0, res["calls"]
@@ -326,7 +328,7 @@ def run_all() -> None:
             "FROM evil-registry.io/busybox:1 AS unused_debug\n"
             "RUN echo debug\n"
             "FROM alpine:3.20 AS prod\n"
-            "CMD [\"/bin/true\"]\n"
+            'CMD ["/bin/true"]\n'
         )
         res_skip = invoke(
             root,
@@ -389,7 +391,9 @@ def run_all() -> None:
         assert res["returncode"] == 0, res
         assert len(build_calls(res)) == 1, res["calls"]
         assert policy_results(res)[0]["result"] == "pass", res
-        assert res["summary"].strip() != "", "expected summary flushed before passthrough"
+        assert (
+            res["summary"].strip() != ""
+        ), "expected summary flushed before passthrough"
 
         # 5. Item 1 (Ex. 2): Uninstrumentable modes (--platform cross-arch, wrap_entrypoint=false, virtual_chalk=true)
         other_arch = "arm64" if BINARY_ARCH == "amd64" else "amd64"
@@ -404,7 +408,7 @@ def run_all() -> None:
                 f"item1_{label}_blocked",
                 ["build", *extra_flags, "-t", "local/app:1", "__CTX__"],
                 golden_policy(mode="enforce", extra=extra_cfg),
-                containerfile="FROM evil-registry.io/ubuntu:22.04\nCMD [\"/bin/true\"]\n",
+                containerfile='FROM evil-registry.io/ubuntu:22.04\nCMD ["/bin/true"]\n',
             )
             assert bad["returncode"] == 1, (label, bad)
             assert len(build_calls(bad)) == 0, (label, bad["calls"])
@@ -416,7 +420,7 @@ def run_all() -> None:
                 f"item1_{label}_pass",
                 ["build", *extra_flags, "-t", "local/app:1", "__CTX__"],
                 golden_policy(mode="enforce", extra=extra_cfg),
-                containerfile="FROM alpine:3.20\nCMD [\"/bin/true\"]\n",
+                containerfile='FROM alpine:3.20\nCMD ["/bin/true"]\n',
             )
             assert ok["returncode"] == 0, (label, ok)
             assert len(build_calls(ok)) == 1, (label, ok["calls"])
@@ -424,7 +428,10 @@ def run_all() -> None:
 
         # 6. Item 1 (Ex. 3): Unrecognized flag & -f - under policy.on_error block vs allow + secret redaction
         for label, extra_args in [
-            ("unknown_flag", ["--build-arg", "TOP_SECRET=never-leak-777", "--totally-bogus-flag"]),
+            (
+                "unknown_flag",
+                ["--build-arg", "TOP_SECRET=never-leak-777", "--totally-bogus-flag"],
+            ),
             ("stdin_file", ["-f", "-"]),
         ]:
             blocked = invoke(
@@ -438,7 +445,9 @@ def run_all() -> None:
             assert blocked["returncode"] == 1, (label, blocked)
             assert len(build_calls(blocked)) == 0, (label, blocked["calls"])
             assert policy_results(blocked)[0]["result"] == "blocked", (label, blocked)
-            assert "never-leak-777" not in json.dumps(blocked["policy_reports"]), blocked
+            assert "never-leak-777" not in json.dumps(
+                blocked["policy_reports"]
+            ), blocked
             assert "never-leak-777" not in json.dumps(blocked["cmd_reports"]), blocked
             assert "never-leak-777" not in blocked["summary"], blocked
 
@@ -476,7 +485,7 @@ def run_all() -> None:
             "containerignore_cert_blocked",
             ["build", "__CTX__"],
             cert_cfg,
-            containerfile="FROM alpine:3.20\nCMD [\"/bin/true\"]\n",
+            containerfile='FROM alpine:3.20\nCMD ["/bin/true"]\n',
             extra_files={"certs/bad.pem": cert_pem},
         )
         assert res_cert_block["returncode"] == 1, res_cert_block
@@ -488,7 +497,7 @@ def run_all() -> None:
             "containerignore_cert_ignored",
             ["build", "__CTX__"],
             cert_cfg,
-            containerfile="FROM alpine:3.20\nCMD [\"/bin/true\"]\n",
+            containerfile='FROM alpine:3.20\nCMD ["/bin/true"]\n',
             extra_files={
                 "certs/bad.pem": cert_pem,
                 ".dockerignore": "nothing_here\n",
@@ -515,7 +524,7 @@ def run_all() -> None:
             "registries_cache_from_blocked",
             ["build", "--cache-from", "type=registry,ref=evil.io/cache:1", "__CTX__"],
             reg_cfg,
-            containerfile="FROM alpine:3.20\nCMD [\"/bin/true\"]\n",
+            containerfile='FROM alpine:3.20\nCMD ["/bin/true"]\n',
         )
         assert res_reg_pull["returncode"] == 1, res_reg_pull
         assert len(build_calls(res_reg_pull)) == 0, res_reg_pull["calls"]
@@ -523,10 +532,10 @@ def run_all() -> None:
         assert "podman build" in res_reg_pull["summary"], res_reg_pull["summary"]
 
         custom_cfg = (
-            'func deny_custom(image: string, digest: string, stage: string, source: string) {\n'
+            "func deny_custom(image: string, digest: string, stage: string, source: string) {\n"
             '  if contains(image, "forbidden") { return "denied by custom_check" }\n'
             '  return ""\n'
-            '}\n'
+            "}\n"
             "policy {\n"
             '  mode: "enforce"\n'
             "  custom_check: func deny_custom\n"
@@ -538,7 +547,7 @@ def run_all() -> None:
             "custom_check_blocked",
             ["build", "__CTX__"],
             custom_cfg,
-            containerfile="FROM forbidden/app:1\nCMD [\"/bin/true\"]\n",
+            containerfile='FROM forbidden/app:1\nCMD ["/bin/true"]\n',
         )
         assert res_custom["returncode"] == 1, res_custom
         assert len(build_calls(res_custom)) == 0, res_custom["calls"]
@@ -552,7 +561,7 @@ def run_all() -> None:
                 "RUN --mount=type=bind,from=assets,target=/assets true\n"
                 "FROM alpine:3.20 AS runtime\n"
                 "COPY --from=builder /tmp/p /tmp/p\n"
-                "CMD [\"/bin/true\"]\n"
+                'CMD ["/bin/true"]\n'
             )
             res_mark = invoke(
                 root,
@@ -578,7 +587,9 @@ def run_all() -> None:
             assert mark.get("DOCKER_ADDITIONAL_CONTEXTS") == {
                 "assets": "docker-image://gcr.io/distroless/base:latest"
             }, mark
-            assert mark["DOCKER_BASE_IMAGES"]["runtime"]["named_contexts"] == "resolved", mark
+            assert (
+                mark["DOCKER_BASE_IMAGES"]["runtime"]["named_contexts"] == "resolved"
+            ), mark
 
         # 10. Item 2: podman push enforcement (banned destination, banned builder/COPY in mark, compliant pass, unchalked on_error)
         compliant_mark = {
@@ -638,20 +649,24 @@ def run_all() -> None:
         assert len(push_calls(res_push_dst)) == 0, res_push_dst["calls"]
         assert policy_results(res_push_dst)[0]["result"] == "blocked", res_push_dst
         assert "podman push" in res_push_dst["summary"], res_push_dst["summary"]
-        assert "evil-registry.io/org/app:1" in res_push_dst["summary"], res_push_dst["summary"]
+        assert "evil-registry.io/org/app:1" in res_push_dst["summary"], res_push_dst[
+            "summary"
+        ]
 
         # 10b. Banned builder / COPY --from recorded in /chalk.json blocks podman push
         banned_copy_mark = json.loads(json.dumps(compliant_mark))
-        banned_copy_mark["DOCKER_COPY_IMAGES"]["builder"].append({
-            "from": "evil-registry.io/tools:1.0",
-            "uri": "evil-registry.io/tools:1.0",
-            "repo": "evil-registry.io/tools",
-            "registry": "evil-registry.io",
-            "name": "tools",
-            "tag": "1.0",
-            "src": ["/tool"],
-            "dest": "/usr/local/bin/tool",
-        })
+        banned_copy_mark["DOCKER_COPY_IMAGES"]["builder"].append(
+            {
+                "from": "evil-registry.io/tools:1.0",
+                "uri": "evil-registry.io/tools:1.0",
+                "repo": "evil-registry.io/tools",
+                "registry": "evil-registry.io",
+                "name": "tools",
+                "tag": "1.0",
+                "src": ["/tool"],
+                "dest": "/usr/local/bin/tool",
+            }
+        )
         res_push_copy = invoke(
             root,
             fake_dir,
@@ -663,7 +678,9 @@ def run_all() -> None:
         assert res_push_copy["returncode"] == 1, res_push_copy
         assert len(push_calls(res_push_copy)) == 0, res_push_copy["calls"]
         assert policy_results(res_push_copy)[0]["result"] == "blocked", res_push_copy
-        assert "evil-registry.io/tools:1.0" in res_push_copy["summary"], res_push_copy["summary"]
+        assert "evil-registry.io/tools:1.0" in res_push_copy["summary"], res_push_copy[
+            "summary"
+        ]
 
         # 10c. Compliant mark + allowed destination passes and runs podman push
         res_push_ok = invoke(
@@ -689,7 +706,9 @@ def run_all() -> None:
         )
         assert res_unchalked_block["returncode"] == 1, res_unchalked_block
         assert len(push_calls(res_unchalked_block)) == 0, res_unchalked_block["calls"]
-        assert policy_results(res_unchalked_block)[0]["result"] == "blocked", res_unchalked_block
+        assert (
+            policy_results(res_unchalked_block)[0]["result"] == "blocked"
+        ), res_unchalked_block
 
         res_unchalked_allow = invoke(
             root,
@@ -701,7 +720,9 @@ def run_all() -> None:
         )
         assert res_unchalked_allow["returncode"] == 0, res_unchalked_allow
         assert len(push_calls(res_unchalked_allow)) == 1, res_unchalked_allow["calls"]
-        assert policy_results(res_unchalked_allow)[0]["result"] == "error", res_unchalked_allow
+        assert (
+            policy_results(res_unchalked_allow)[0]["result"] == "error"
+        ), res_unchalked_allow
 
         # 11. Remaining built-in rules smoke matrix (packages, licenses, sast, secrets, dependency_review)
         #     so all 9 built-in rules are proven end-to-end through `./chalk podman`.
@@ -788,7 +809,9 @@ def run_all() -> None:
         secret_mark["SECRET_SCANNER"] = {
             "trufflehog": [
                 {
-                    "SourceMetadata": {"Data": {"Filesystem": {"file": "app/.env", "line": 3}}},
+                    "SourceMetadata": {
+                        "Data": {"Filesystem": {"file": "app/.env", "line": 3}}
+                    },
                     "DetectorName": "AWS",
                     "Verified": True,
                     "RawHash": "ab12",
@@ -822,7 +845,7 @@ def run_all() -> None:
                 '  config_json: """{"id":"vuln@1","mode":"audit","vulnerabilities":{"enabled":true,"dependency_review":{"events":["pull_request"]}}}"""\n'
                 "}\n"
             ),
-            containerfile="FROM alpine:3.20\nCMD [\"/bin/true\"]\n",
+            containerfile='FROM alpine:3.20\nCMD ["/bin/true"]\n',
         )
         assert res_dep["returncode"] == 0, res_dep
         assert policy_results(res_dep)[0]["id"] == "vuln@1", res_dep
