@@ -21,7 +21,7 @@ import ".."/[
   utils/exec,
   utils/json,
 ]
-import "../docker"/[ids, util]
+import "../docker"/[ids, policy as docker_policy, util]
 import "./cmdline"
 import "./chalk_platform"
 import "./exec" as podman_exec
@@ -30,6 +30,7 @@ import "./image"
 import "./inject"
 import "./notice"
 import "./platform"
+import "./policy"
 import "./report"
 import "./run"
 import "./scan"
@@ -108,6 +109,7 @@ proc preparePodmanChalk(spec: podman_types.PodmanBuildSpec,
     chalk.collectedData.setIfNeeded("DOCKER_TAGS", spec.tags)
   if spec.target != "":
     chalk.collectedData.setIfSubscribed("DOCKER_TARGET", spec.startup.stageAlias)
+  populatePodmanMarkPolicyMetadata(spec, baseChalk, dict, some(target))
   redactCollectedArgs(spec)
   collectChalkTimeArtifactInfo(chalk)
   redactCollectedArgs(spec, chalk)
@@ -167,12 +169,28 @@ proc finalizeImage(exe: string, spec: podman_types.PodmanBuildSpec,
     error("podman post-command: reporting failed")
   return 0
 
-proc beginAcceptedCollection(spec: podman_types.PodmanBuildSpec) =
+proc podmanContextDirs(spec: podman_types.PodmanBuildSpec): seq[string] =
+  let mainCtx =
+    if spec.resolvedContext != "": spec.resolvedContext
+    else: spec.contextArg.localDir()
+  if mainCtx != "":
+    result.add(mainCtx)
+  if spec.extraContexts != nil:
+    for _, value in spec.extraContexts:
+      if value.isImageContext():
+        continue
+      let dir = value.localDir()
+      if dir != "" and dir notin result:
+        result.add(dir)
+
+proc beginAcceptedCollection(spec: podman_types.PodmanBuildSpec,
+                             alreadyInitialized = false) =
   setFullCommandName("build")
   forceReportKeys(["_OP_ARTIFACT_TYPE", "PODMAN_IMAGE_ID"])
-  setContextDirectories(@[spec.resolvedContext])
+  setContextDirectories(podmanContextDirs(spec))
   loadAttestation(forceLoad = true, withPrivateKey = true)
-  initCollection()
+  if not alreadyInitialized:
+    initCollection()
 
 proc podmanWrapEntrypointEnabled(): bool =
   # Some unit tests call runPodmanCommand without loading the configuration
@@ -240,7 +258,7 @@ proc maybeNotifyCuriosityIgnored(recordInReport: bool, notified: var bool) =
     info("podman: " & PodmanCuriosityNoticeText)
 
 proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
-  let route = classifyPodmanArgs(args)
+  var route = classifyPodmanArgs(args)
   if exe == "":
     var operation = none(PodmanOperation)
     case route.kind
@@ -260,30 +278,132 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
       ))
     return 127
 
+  proc passThroughReplacingSelf(rawArgs: seq[string],
+                                reportArgs: seq[string],
+                                confidential: seq[podman_types.PodmanConfidentialArg],
+                                quiet = false) {.noreturn.} =
+    flushPodmanPolicyBeforePassThrough(reportArgs, confidential, quiet)
+    execReplacingSelf(exe, rawArgs)
+
   var curiosityNotified = false
   # C execve stripping applies to every wrapped Podman command (build, run,
   # pull, push, passthrough) because rootless Podman networking (passt) can
   # deadlock under co-monitor outside builds as well; emit the operational
   # notice here so non-build commands never drop Curiosity silently.
   maybeNotifyCuriosityIgnored(recordInReport = false, notified = curiosityNotified)
+
+  # Evaluate build/push policies BEFORE any instrumentation-eligibility or
+  # passthrough exit (FROM scratch, podman.wrap_entrypoint = false,
+  # virtual_chalk, cross-platform builds, unrecognized build/push flags,
+  # command aliases, and supported leading global flags).
+  var
+    collectionInitialized = false
+    policyQuiet           = (if route.kind == prInstrument: route.spec.quietOutput else: false)
+    policyConfidential    = route.confidentialArgs
+  if podmanPolicyEnabled():
+    proc evaluateParsedBuildPolicy(spec: var podman_types.PodmanBuildSpec,
+                                   reportArgs: seq[string],
+                                   confidentialArgs: seq[podman_types.PodmanConfidentialArg]) =
+      setFullCommandName("build")
+      setArgs(reportArgs)
+      forceReportKeys(["_OP_ARTIFACT_TYPE", "PODMAN_IMAGE_ID"])
+      let ctxDirs = podmanContextDirs(spec)
+      if len(ctxDirs) > 0:
+        setContextDirectories(ctxDirs)
+      var initErr = ""
+      try:
+        initCollection()
+        collectionInitialized = true
+      except CatchableError:
+        initErr = "could not initialize build collection: " & getCurrentExceptionMsg()
+      try:
+        evaluatePodmanBuildPolicies(spec, spec.requestedPlatform, exe, initErr = initErr)
+      except PolicyViolation as e:
+        podmanPolicyBlocked(reportArgs, confidentialArgs,
+                            spec.quietOutput, e.msg)
+      except CatchableError as e:
+        try:
+          evaluateFailedPodmanPolicies(
+            "build",
+            e.msg,
+            podmanBuildInfo(spec, spec.requestedPlatform),
+            spec.contextArg,
+          )
+        except PolicyViolation as pe:
+          podmanPolicyBlocked(reportArgs, confidentialArgs,
+                              spec.quietOutput, pe.msg)
+
+    if route.kind == prInstrument:
+      evaluateParsedBuildPolicy(route.spec, route.reportArgs, route.confidentialArgs)
+    elif route.kind == prPassThrough and route.skip.isSome():
+      let skip = route.skip.get()
+      if skip.operation in {poBuild, poPush}:
+        let sub = classifyPodmanPolicySubcommand(route.originalArgs)
+        if sub.route.isSome() and sub.route.get().kind == prInstrument:
+          var inner = sub.route.get()
+          let mergedConf = route.confidentialArgs & inner.confidentialArgs
+          policyConfidential = mergedConf
+          policyQuiet = inner.spec.quietOutput
+          evaluateParsedBuildPolicy(inner.spec, route.reportArgs, mergedConf)
+        elif sub.route.isSome() and sub.route.get().kind == prPush:
+          let inner = sub.route.get()
+          let mergedConf = route.confidentialArgs & inner.confidentialArgs
+          policyConfidential = mergedConf
+          setFullCommandName("push")
+          setArgs(route.reportArgs)
+          var pushChalk: ChalkObj = nil
+          if sub.canLocalPushScan:
+            var scanCancel = none(podman_types.ChildResult)
+            try:
+              let scanned = scanPushImage(exe, inner.image, scanCancel)
+              if scanCancel.isSome():
+                return cancellationExit(scanCancel.get())
+              if scanned.isSome():
+                pushChalk = scanned.get()
+            except CatchableError:
+              discard
+          try:
+            evaluatePodmanPushPolicies(inner, pushChalk)
+          except PolicyViolation as e:
+            podmanPolicyBlocked(route.reportArgs, mergedConf, false, e.msg)
+          except CatchableError as e:
+            try:
+              evaluateFailedPodmanPolicies("push", e.msg, podmanPushInfo(inner))
+            except PolicyViolation as pe:
+              podmanPolicyBlocked(route.reportArgs, mergedConf, false, pe.msg)
+        else:
+          let opName = if skip.operation == poBuild: "build" else: "push"
+          setFullCommandName(opName)
+          setArgs(route.reportArgs)
+          try:
+            evaluateFailedPodmanPolicies(
+              opName,
+              skipReasonMessage(skip),
+              podmanFallbackInfo(opName, route.reportArgs),
+            )
+          except PolicyViolation as e:
+            podmanPolicyBlocked(route.reportArgs, route.confidentialArgs, false, e.msg)
+
   let isBuild = route.kind == prInstrument or
                 (route.kind == prPassThrough and route.skip.isSome() and
                  route.skip.get().operation == poBuild)
   if isBuild and virtualChalkEnabled():
     emitPodmanVirtualBuildNotice()
-    execReplacingSelf(exe, route.originalArgs)
+    passThroughReplacingSelf(route.originalArgs, route.reportArgs,
+                             policyConfidential, policyQuiet)
 
   if route.kind == prInstrument and not podmanWrapEntrypointEnabled():
-    execReplacingSelf(exe, route.spec.originalArgs)
+    passThroughReplacingSelf(route.spec.originalArgs, route.spec.reportArgs,
+                             route.spec.confidentialArgs, route.spec.quietOutput)
 
   if route.kind in {prInstrument, prPush, prPull}:
     setArgs(route.reportArgs)
 
-
   if route.kind == prPassThrough:
     if route.skip.isSome():
       emitPodmanSkip(route.skip.get())
-    execReplacingSelf(exe, route.originalArgs)
+    passThroughReplacingSelf(route.originalArgs, route.reportArgs,
+                             policyConfidential, policyQuiet)
 
   case route.kind
   of prPull:
@@ -296,7 +416,8 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
   let resolved = resolvePodmanInputs(route.spec, chalkPath)
   if resolved.kind == pirRefused:
     emitPodmanSkip(PodmanSkip(operation: poBuild, reason: resolved.reason))
-    execReplacingSelf(exe, route.spec.originalArgs)
+    passThroughReplacingSelf(route.spec.originalArgs, route.spec.reportArgs,
+                             route.spec.confidentialArgs, route.spec.quietOutput)
   var spec = resolved.spec
   disableReportCacheForRun()
 
@@ -305,7 +426,8 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
     return cancellationExit(info.child)
   if info.child.kind != podman_types.ceExited or info.child.exitCode != 0:
     try:
-      beginAcceptedCollection(spec)
+      beginAcceptedCollection(spec, collectionInitialized)
+      collectionInitialized = true
     except:
       discard
     maybeNotifyCuriosityIgnored(recordInReport = true, notified = curiosityNotified)
@@ -317,7 +439,8 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
   if hostPlatform.kind == phrRefused:
     emitPodmanSkip(PodmanSkip(operation: poBuild,
                              reason: hostPlatform.reason))
-    execReplacingSelf(exe, spec.originalArgs)
+    passThroughReplacingSelf(spec.originalArgs, spec.reportArgs,
+                             spec.confidentialArgs, spec.quietOutput)
   spec.guardNoNetwork = guardCanSkipNetwork(info.stdout)
 
   let
@@ -328,7 +451,8 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
   if declaredSkip.isSome():
     emitPodmanSkip(PodmanSkip(operation: poBuild,
                              reason: declaredSkip.get()))
-    execReplacingSelf(exe, spec.originalArgs)
+    passThroughReplacingSelf(spec.originalArgs, spec.reportArgs,
+                             spec.confidentialArgs, spec.quietOutput)
 
   var
     cancellation = none(podman_types.ChildResult)
@@ -346,7 +470,8 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
                              inspected, resolved.target)
   if base.kind == fbdSkip:
     emitPodmanSkip(PodmanSkip(operation: poBuild, reason: base.reason))
-    execReplacingSelf(exe, spec.originalArgs)
+    passThroughReplacingSelf(spec.originalArgs, spec.reportArgs,
+                             spec.confidentialArgs, spec.quietOutput)
 
   let startup = podman_exec.planStartup(spec.startup, base.root)
   if startup.kind == podman_exec.sprRefuse:
@@ -354,11 +479,13 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
       operation: poBuild,
       reason:    PodmanSkipReason(kind: psrNoStartup),
     ))
-    execReplacingSelf(exe, spec.originalArgs)
+    passThroughReplacingSelf(spec.originalArgs, spec.reportArgs,
+                             spec.confidentialArgs, spec.quietOutput)
   spec.startupPlan = some(startup.plan)
 
   try:
-    beginAcceptedCollection(spec)
+    beginAcceptedCollection(spec, collectionInitialized)
+    collectionInitialized = true
   except:
     return failOpenOriginal(exe, spec, pasCollectionInitialization)
   maybeNotifyCuriosityIgnored(recordInReport = true, notified = curiosityNotified)

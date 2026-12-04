@@ -355,3 +355,23 @@ proc doPodmanReporting*(
     # before the caller can reuse or cache the collection state.
     redactPodmanRetainedState(confidential)
     restoreHostCollection()
+
+proc doPodmanPolicyOnlyReporting*(
+    reportArgs: seq[string],
+    confidential: openArray[podman_types.PodmanConfidentialArg],
+    quietOutput = false,
+) =
+  ## Flush only the `"policy"` report and `GITHUB_STEP_SUMMARY` with Podman
+  ## confidential-argument redaction, without emitting a command `"report"` or
+  ## custom reports.
+  setArgs(reportArgs)
+  try:
+    collectRunTimeHostInfo()
+  finally:
+    redactPodmanRetainedState(confidential)
+  suspendHostCollection()
+  try:
+    doPolicyOnlyReporting(reportStdoutToStderr = quietOutput)
+  finally:
+    redactPodmanRetainedState(confidential)
+    restoreHostCollection()

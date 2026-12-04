@@ -9,6 +9,7 @@ import std/[
   json,
   options,
   os,
+  tables,
 ]
 import "../docker"/dockerfile
 import "../types" as chalk_types
@@ -115,6 +116,11 @@ type
     target*:                string
     customerIidFile*:       string
     contextNames*:          seq[string]
+    buildArgs*:             OrderedTableRef[string, string]
+    extraContexts*:         OrderedTableRef[string, string]
+    cacheFrom*:             seq[string]
+    cacheTo*:               seq[string]
+    skipUnusedStages*:      Option[bool]
     pullPolicy*:            BasePullPolicy
     fileValueIndex*:        int
     fileEqualsPrefix*:      string
@@ -129,6 +135,7 @@ type
     sbom*:                  PodmanSbomNativeOutputs
     authfile*:              string
     labelInstructions*:     seq[string]
+    pinnedBaseDigests*:     TableRef[string, string]
 
   PodmanRoute* = object
     originalArgs*:     seq[string]

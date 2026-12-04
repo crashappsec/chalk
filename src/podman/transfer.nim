@@ -38,6 +38,7 @@ import ".."/[
   attestation_api,
   collect,
   config,
+  policy/summary,
   run_management,
   types,
   utils/exec,
@@ -51,6 +52,7 @@ import "./report"
 import "./scan"
 import "./sbom"
 import "./notice"
+import "./policy"
 import "./types" as podman_types
 
 type PodmanPushPreparationStep* = enum
@@ -83,7 +85,7 @@ proc preparePushAttestation() =
       return
   loadAttestation(forceLoad = true, withPrivateKey = true)
 
-proc scanPushImage(
+proc scanPushImage*(
     exe, image: string,
     cancellation: var Option[podman_types.ChildResult],
 ): Option[ChalkObj] =
@@ -229,65 +231,85 @@ proc runPodmanPush*(exe: string, route: podman_types.PodmanRoute): int =
     chalk: ChalkObj
     collectAfterPush = false
   try:
-    preparePushAttestation()
-    let chalkOpt = scanPushImage(exe, route.image, cancellation)
-    if cancellation.isSome():
-      return cancellationExit(cancellation.get())
+    try:
+      let chalkOpt = scanPushImage(exe, route.image, cancellation)
+      if cancellation.isSome():
+        return cancellationExit(cancellation.get())
 
-    if chalkOpt.isNone():
-      error("podman: image cannot be collected; pushing without collection")
-      emitPodmanSkip(PodmanSkip(
-        operation: poPush,
-        reason:    PodmanSkipReason(kind: psrImageScanUnavailable),
-      ))
-    else:
-      chalk = chalkOpt.get()
+      if chalkOpt.isNone():
+        if podmanPolicyEnabled():
+          evaluatePodmanPushPolicies(route, nil)
+        error("podman: image cannot be collected; pushing without collection")
+        emitPodmanSkip(PodmanSkip(
+          operation: poPush,
+          reason:    PodmanSkipReason(kind: psrImageScanUnavailable),
+        ))
+      else:
+        chalk = chalkOpt.get()
+        if podmanPolicyEnabled():
+          evaluatePodmanPushPolicies(route, chalk)
+        preparePushAttestation()
+        chalk.withErrorContext():
+          # An externally supplied or modified mark may contain repository
+          # fields from another publication. This push must report only what it
+          # publishes.
+          for key in ["_REPO_DIGESTS", "_REPO_LIST_DIGESTS", "_REPO_TAGS"]:
+            chalk.collectedData.del(key)
+
+          if not chalk.isChalked():
+            warn("podman: " & chalk.name &
+                 " is not chalked. reporting will be limited")
+            # These plugins mint new identities (CHALK_ID, METADATA_ID). Pushing
+            # an unmarked image should report what is there, not invent a mark.
+            suspendChalkCollectionFor("attestation")
+            suspendChalkCollectionFor("podman")
+
+          initializePushCollection()
+          chalk.addToAllChalks()
+          chalk.collectedData["_OP_ARTIFACT_CONTEXT"] = pack("push")
+          collectPushChalkTime(chalk)
+        collectAfterPush = true
+    except PolicyViolation as e:
+      podmanPolicyBlocked(route.reportArgs, route.confidentialArgs, false, e.msg)
+    except CatchableError as e:
+      if podmanPolicyEnabled() and not policyEvaluated:
+        try:
+          evaluateFailedPodmanPolicies("push", e.msg, podmanPushInfo(route))
+        except PolicyViolation as pe:
+          podmanPolicyBlocked(route.reportArgs, route.confidentialArgs, false, pe.msg)
+      try:
+        redactPodmanRetainedState(route.confidentialArgs)
+      except CatchableError:
+        discard
+      try:
+        error("podman push: preparation failed; pushing without collection")
+      except CatchableError:
+        discard
+
+    # This is the exact launch boundary. Nothing below may invoke Podman again.
+    let pushed = runOriginalPushOnce(exe, route)
+    result = pushed.status
+    if not pushed.completed:
+      return result
+    if not collectAfterPush:
+      flushPodmanPolicyBeforePassThrough(route.reportArgs, route.confidentialArgs)
+      return result
+    try:
       chalk.withErrorContext():
-        # An externally supplied or modified mark may contain repository
-        # fields from another publication. This push must report only what it
-        # publishes.
-        for key in ["_REPO_DIGESTS", "_REPO_LIST_DIGESTS", "_REPO_TAGS"]:
-          chalk.collectedData.del(key)
-
-        if not chalk.isChalked():
-          warn("podman: " & chalk.name &
-               " is not chalked. reporting will be limited")
-          # These plugins mint new identities (CHALK_ID, METADATA_ID). Pushing
-          # an unmarked image should report what is there, not invent a mark.
-          suspendChalkCollectionFor("attestation")
-          suspendChalkCollectionFor("podman")
-
-        initializePushCollection()
-        chalk.addToAllChalks()
-        chalk.collectedData["_OP_ARTIFACT_CONTEXT"] = pack("push")
-        collectPushChalkTime(chalk)
-      collectAfterPush = true
-  except CatchableError:
-    try:
-      redactPodmanRetainedState(route.confidentialArgs)
+        finishPush(chalk, result, route)
     except CatchableError:
-      discard
-    try:
-      error("podman push: preparation failed; pushing without collection")
-    except CatchableError:
-      discard
-
-  # This is the exact launch boundary. Nothing below may invoke Podman again.
-  let pushed = runOriginalPushOnce(exe, route)
-  result = pushed.status
-  if not pushed.completed:
-    return result
-  if not collectAfterPush:
-    return result
-  try:
-    chalk.withErrorContext():
-      finishPush(chalk, result, route)
-  except CatchableError:
-    try:
-      redactPodmanRetainedState(route.confidentialArgs)
-    except CatchableError:
-      discard
-    try:
-      error("podman push: post-command collection failed")
-    except CatchableError:
-      discard
+      try:
+        redactPodmanRetainedState(route.confidentialArgs)
+      except CatchableError:
+        discard
+      try:
+        error("podman push: post-command collection failed")
+      except CatchableError:
+        discard
+  finally:
+    if con4mRuntime != nil:
+      try:
+        writePolicySummary()
+      except CatchableError:
+        warn("policy: could not write the GitHub step summary: " &
+             getCurrentExceptionMsg())

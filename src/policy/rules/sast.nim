@@ -562,7 +562,8 @@ proc collectSources*(input: PolicyInput, runTools, toolsRan: bool): tuple[source
   var ignores = initTable[string, DockerIgnore]()
   for dir in input.contextDirs:
     try:
-      ignores[dir] = loadDockerignore(dir, input.mainContextDockerfile(dir))
+      ignores[dir] = loadDockerignore(dir, input.mainContextDockerfile(dir),
+                                      input.preferContainerignore)
     except CatchableError:
       # docker cannot read it either; results are not filtered
       result.errors.add(newSubjectFinding(ruleName, "error", dir,

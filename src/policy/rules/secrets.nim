@@ -563,7 +563,8 @@ proc checkSecrets(input: PolicyInput): seq[PolicyFinding] =
   for dir in input.scannedContexts(findings):
     let main = dir == input.mainContextDir
     try:
-      let ignore = loadDockerignore(dir, input.mainContextDockerfile(dir))
+      let ignore = loadDockerignore(dir, input.mainContextDockerfile(dir),
+                                    input.preferContainerignore)
       let scan = scanPath(dir, loaded.verify,
                           trufflehogExcludes(dir, ignore, loaded.excludePaths))
       findings.add(loaded.check(scan.results, dir, ignore, relative = main))

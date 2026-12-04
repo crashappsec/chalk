@@ -275,6 +275,7 @@ int chalk_podman_exec_replacing_self(const char *exe, char *const argv[])
     warn_sanitize_env_oom();
   }
   restore_original_process_state();
+  fflush(NULL);
   execve(exe, argv, envp != NULL ? envp : environ);
   free_sanitized_envp(envp, owned_preload);
   return -1;

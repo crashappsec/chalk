@@ -1,0 +1,581 @@
+import std/[options, os, strutils, tables]
+import ../../src/chalkjson
+import ../../src/types
+import ../../src/docker/[dockerfile, ids, policy_subjects]
+import ../../src/policy/[api, engine, summary]
+import ../../src/podman/[binding, chalk_platform, cmdline, exec as podman_exec, notice, policy, report, types as podman_types]
+
+template assertEq(a, b: untyped) =
+  doAssert a == b, $a & " != " & $b
+
+proc repos(input: PolicyInput): seq[string] =
+  for s in input.subjects:
+    result.add(s.source & ":" & s.image.repo)
+
+proc pullRepos(input: PolicyInput): seq[string] =
+  for s in input.pullRefs:
+    result.add(s.source & ":" & s.image.repo)
+
+proc testCmdlinePolicyFieldsAndRedaction() =
+  putEnv("PODMAN_POLICY_ENV_ARG", "env-resolved-val")
+  defer: delEnv("PODMAN_POLICY_ENV_ARG")
+
+  let route = classifyPodmanArgs(@[
+    "build",
+    "--build-arg", "BASE_IMG=alpine:3.20",
+    "--build-arg", "PODMAN_POLICY_ENV_ARG",
+    "--build-arg", "SECRET_TOKEN=top-secret-42",
+    "--build-context", "assets=docker-image://ghcr.io/org/assets:v2",
+    "--cache-from", "type=registry,ref=ghcr.io/org/cache:in",
+    "--cache-to", "type=registry,ref=ghcr.io/org/cache:out",
+    "--skip-unused-stages=false",
+    "-t", "registry.example.com/app:1",
+    ".",
+  ])
+  doAssert route.kind == prInstrument
+  let spec = route.spec
+  assertEq(spec.buildArgs["BASE_IMG"], "alpine:3.20")
+  assertEq(spec.buildArgs["PODMAN_POLICY_ENV_ARG"], "env-resolved-val")
+  assertEq(spec.buildArgs["SECRET_TOKEN"], "top-secret-42")
+  assertEq(spec.extraContexts["assets"], "docker-image://ghcr.io/org/assets:v2")
+  assertEq(spec.contextNames, @["assets"])
+  assertEq(spec.cacheFrom, @["type=registry,ref=ghcr.io/org/cache:in"])
+  assertEq(spec.cacheTo, @["type=registry,ref=ghcr.io/org/cache:out"])
+  doAssert spec.skipUnusedStages.isSome() and not spec.skipUnusedStages.get()
+
+  # Confidential values remain redacted in reportArgs.
+  let joinedReport = spec.reportArgs.join(" ")
+  doAssert "top-secret-42" notin joinedReport
+  doAssert "assets=docker-image://ghcr.io/org/assets:v2" notin joinedReport
+  doAssert redactedArgText in joinedReport
+
+  # Default bare --skip-unused-stages sets true.
+  let bareSkip = classifyPodmanArgs(@["build", "--skip-unused-stages", "."])
+  doAssert bareSkip.kind == prInstrument
+  doAssert bareSkip.spec.skipUnusedStages.isSome() and bareSkip.spec.skipUnusedStages.get()
+
+  # Unspecified --skip-unused-stages leaves none (defaults to reachable stages only).
+  let defaultSkip = classifyPodmanArgs(@["build", "."])
+  doAssert defaultSkip.kind == prInstrument
+  doAssert defaultSkip.spec.skipUnusedStages.isNone()
+
+proc testItem1RefusedMetadataAndOnError() =
+  # Unrecognized build flag retains poBuild skip metadata and redacts secrets.
+  let badFlag = classifyPodmanArgs(@[
+    "build",
+    "--build-arg", "API_KEY=do-not-leak-99",
+    "--totally-unknown-flag",
+    ".",
+  ])
+  doAssert badFlag.kind == prPassThrough
+  doAssert badFlag.skip.isSome()
+  assertEq(badFlag.skip.get().operation, poBuild)
+  assertEq(badFlag.skip.get().reason.kind, psrUnsupportedFlag)
+  doAssert "do-not-leak-99" notin badFlag.reportArgs.join(" ")
+  doAssert redactedArgText in badFlag.reportArgs.join(" ")
+  doAssert "unsupported podman flag" in skipReasonMessage(badFlag.skip.get())
+
+  # Stdin Containerfile (-f -) classifies as poBuild passThrough with clear reason.
+  let stdinCf = classifyPodmanArgs(@["build", "-f", "-", "."])
+  doAssert stdinCf.kind == prPassThrough and stdinCf.skip.isSome()
+  assertEq(stdinCf.skip.get().operation, poBuild)
+  assertEq(stdinCf.skip.get().reason.kind, psrInvalidFlag)
+  doAssert "--file" in skipReasonMessage(stdinCf.skip.get())
+
+  # Leading global flag before push classifies as poPush passThrough.
+  let globalPush = classifyPodmanArgs(@["--root", "/tmp/store", "push", "app:1"])
+  doAssert globalPush.kind == prPassThrough and globalPush.skip.isSome()
+  assertEq(globalPush.skip.get().operation, poPush)
+
+  # policy.on_error governs failed policy evaluation: block vs allow.
+  let dummyRule = PolicyRule(
+    name: "golden_images",
+    requiresAllSubjects: true,
+    load: proc(): bool = true,
+    check: proc(subjects: seq[PolicySubject]): seq[PolicyFinding] = @[],
+  )
+  let failedInput = PolicyInput(
+    collectionFailed: true,
+    errors: @[collectionError(skipReasonMessage(badFlag.skip.get()))],
+  )
+  let blockCfg = PolicyConfig(id: "p-block", mode: "enforce", onError: "block")
+  let blockRes = evaluatePolicy(blockCfg, @[dummyRule], failedInput)
+  assertEq(blockRes.result, "blocked")
+
+  let allowCfg = PolicyConfig(id: "p-allow", mode: "enforce", onError: "allow")
+  let allowRes = evaluatePolicy(allowCfg, @[dummyRule], failedInput)
+  assertEq(allowRes.result, "error")
+
+proc testSharedSubjectExtractionAndStageReachability() =
+  let containerfile = """
+# syntax=docker/dockerfile:1.7
+ARG BASE_IMG=alpine:3.19
+FROM busybox:1.36 AS unused_stage
+RUN echo unused
+
+FROM golang:1.22 AS builder
+COPY --from=quay.io/org/tools:1.0 /tool /usr/local/bin/tool
+RUN --mount=type=bind,from=ghcr.io/org/cache:v1,target=/cache true
+RUN --mount=type=bind,from=assets,target=/assets true
+
+FROM ${BASE_IMG} AS final
+COPY --from=builder /usr/local/bin/tool /tool
+"""
+  let route = classifyPodmanArgs(@[
+    "build",
+    "--build-arg", "BASE_IMG=gcr.io/distroless/static:nonroot",
+    "--build-context", "assets=docker-image://ghcr.io/org/assets:v2",
+    "--cache-from", "type=registry,ref=ghcr.io/org/cache-in:1",
+    "--cache-to", "type=registry,ref=ghcr.io/org/cache-out:1",
+    ".",
+  ])
+  doAssert route.kind == prInstrument
+  let ctx = newPodmanPolicyInvocation(route.spec, containerfile, "/tmp/Containerfile")
+
+  # Default (--skip-unused-stages=true): unused_stage is skipped.
+  var reachable = ctx.buildSubjects(allStages = false)
+  reachable.addPullRefs(ctx)
+  assertEq(reachable.repos(), @[
+    "from:golang",
+    "from:gcr.io/distroless/static",
+    "copy_from:quay.io/org/tools",
+    "mount_from:ghcr.io/org/cache",
+    "mount_from:ghcr.io/org/assets",
+  ])
+  assertEq(reachable.pullRepos(), @[
+    "syntax:docker/dockerfile",
+    "cache_from:ghcr.io/org/cache-in",
+  ])
+  assertEq(ctx.buildPushTargets(), @["ghcr.io/org/cache-out:1"])
+
+  # Explicit --skip-unused-stages=false: unused_stage is included.
+  let allStages = ctx.buildSubjects(allStages = true)
+  assertEq(allStages.repos(), @[
+    "from:busybox",
+    "from:golang",
+    "from:gcr.io/distroless/static",
+    "copy_from:quay.io/org/tools",
+    "mount_from:ghcr.io/org/cache",
+    "mount_from:ghcr.io/org/assets",
+  ])
+
+  # Multi-stage builder -> FROM scratch still reports banned builder subject.
+  let scratchCf = """
+FROM evil-registry.io/golang:1.22 AS builder
+RUN echo build > /bin/app
+
+FROM scratch
+COPY --from=builder /bin/app /app
+"""
+  let scratchCtx = newPodmanPolicyInvocation(route.spec, scratchCf, "/tmp/Containerfile")
+  assertEq(scratchCtx.buildSubjects(allStages = false).repos(), @["from:evil-registry.io/golang"])
+  assertEq(scratchCtx.buildSubjects(allStages = false).subjects[0].image.registry, "evil-registry.io")
+
+proc testItem2MarkMetadataAndPushParity() =
+  let containerfile = """
+FROM golang:1.22 AS builder
+COPY --from=quay.io/org/tools:1.0 /tool /usr/local/bin/tool
+RUN --mount=type=bind,from=assets,target=/assets true
+
+FROM gcr.io/distroless/static:nonroot AS runtime
+COPY --from=builder /usr/local/bin/tool /tool
+"""
+  var route = classifyPodmanArgs(@[
+    "build",
+    "--build-context", "assets=docker-image://ghcr.io/org/assets:v2",
+    "-t", "local/app:dev",
+    ".",
+  ])
+  doAssert route.kind == prInstrument
+  var spec = route.spec
+  spec.containerfileText = containerfile
+  spec.resolvedContainerfile = "/tmp/Containerfile"
+
+  let baseChalk = ChalkObj(
+    imageId: "sha256:" & "1".repeat(64),
+    collectedData: ChalkDict(),
+    extract: ChalkDict(),
+  )
+  baseChalk.extract["METADATA_ID"] = pack("base-meta-123")
+
+  let dict = ChalkDict()
+  let prevKeys = subscribedKeys
+  defer: subscribedKeys = prevKeys
+  subscribedKeys["DOCKER_BASE_IMAGES"] = true
+  subscribedKeys["DOCKER_COPY_IMAGES"] = true
+  subscribedKeys["DOCKER_ADDITIONAL_CONTEXTS"] = true
+  populatePodmanMarkPolicyMetadata(spec, baseChalk, dict)
+
+  doAssert "DOCKER_BASE_IMAGES" in dict
+  doAssert "DOCKER_COPY_IMAGES" in dict
+  doAssert "DOCKER_ADDITIONAL_CONTEXTS" in dict
+
+  # Verify golden schema matches Docker's exact formatBaseImages / formatCopyImages.
+  let bases = unpack[ChalkDict](dict["DOCKER_BASE_IMAGES"])
+  let runtimeBase = unpack[TableRef[string, string]](bases["runtime"])
+  assertEq(runtimeBase["named_contexts"], "resolved")
+  assertEq(runtimeBase["built"], "true")
+  assertEq(runtimeBase["uri"], "gcr.io/distroless/static:nonroot")
+  assertEq(runtimeBase["config_digest"], "1".repeat(64))
+  assertEq(runtimeBase["metadata_id"], "base-meta-123")
+
+  let copies = unpack[ChalkDict](dict["DOCKER_COPY_IMAGES"])
+  let builderCopies = unpack[seq[ChalkDict]](copies["builder"])
+  assertEq(builderCopies.len, 2)
+  assertEq(unpack[string](builderCopies[0]["uri"]), "quay.io/org/tools:1.0")
+  assertEq(unpack[string](builderCopies[1]["named_context"]), "docker-image://ghcr.io/org/assets:v2")
+  doAssert unpack[bool](builderCopies[1]["mount"])
+
+  let runtimeCopies = unpack[seq[ChalkDict]](copies["runtime"])
+  assertEq(runtimeCopies.len, 1)
+  doAssert unpack[bool](runtimeCopies[0]["from_stage"])
+
+  # Round-trip through JSON (simulating /chalk.json read back on podman push / docker push).
+  let markJson = pack(dict).boxToJson()
+  let extracted = ChalkObj(extract: unpack[ChalkDict](parseJson(markJson).nimJsonToBox()))
+  let pushed = pushInput(extracted, "local/app:dev")
+  assertEq(pushed.errors.len, 0)
+  assertEq(pushed.repos(), @[
+    "from:golang",
+    "from:gcr.io/distroless/static",
+    "copy_from:quay.io/org/tools",
+    "mount_from:ghcr.io/org/assets",
+  ])
+
+  # Unchalked image (nil) emits collection error for policy.on_error.
+  let unchalked = pushInput(nil, "local/unchalked:1")
+  assertEq(unchalked.errors.len, 1)
+  assertEq(unchalked.errors[0].image, "local/unchalked:1")
+
+  # podman push <src> <dst> extracts destination as push target; single arg uses image.
+  let twoArgPush = classifyPodmanArgs(@["push", "local/app:dev", "ghcr.io/org/app:v1"])
+  doAssert twoArgPush.kind == prPush
+  assertEq(unpack[seq[string]](podmanPushInfo(twoArgPush)["tags"]), @["ghcr.io/org/app:v1"])
+
+  let oneArgPush = classifyPodmanArgs(@["push", "ghcr.io/org/app:v1"])
+  doAssert oneArgPush.kind == prPush
+  assertEq(unpack[seq[string]](podmanPushInfo(oneArgPush)["tags"]), @["ghcr.io/org/app:v1"])
+
+proc testReviewRegressionFixes() =
+  # 1. Explicit empty --build-arg K= and host env non-shadowing.
+  putEnv("PODMAN_SHADOW_BASE", "alpine:3.20")
+  defer: delEnv("PODMAN_SHADOW_BASE")
+
+  let explicitEmpty = classifyPodmanArgs(@["build", "--build-arg", "PODMAN_SHADOW_BASE=", "."])
+  doAssert explicitEmpty.kind == prInstrument
+  assertEq(explicitEmpty.spec.buildArgs["PODMAN_SHADOW_BASE"], "")
+  let emptyCtx = newPodmanPolicyInvocation(
+    explicitEmpty.spec,
+    "ARG PODMAN_SHADOW_BASE=alpine:3.19\nFROM ${PODMAN_SHADOW_BASE:-evil.io/fallback:1}\n",
+  )
+  assertEq(emptyCtx.buildSubjects().repos(), @["from:evil.io/fallback"])
+
+  let explicitOverride = classifyPodmanArgs(@[
+    "build", "--build-arg", "PODMAN_SHADOW_BASE=evil.io/explicit:1", ".",
+  ])
+  let overrideCtx = newPodmanPolicyInvocation(
+    explicitOverride.spec,
+    "ARG PODMAN_SHADOW_BASE\nFROM ${PODMAN_SHADOW_BASE}\n",
+  )
+  assertEq(overrideCtx.buildSubjects().repos(), @["from:evil.io/explicit"])
+
+  # 2. Push transport normalization (docker:// stripped, non-registry skipped).
+  let dockerDestPush = classifyPodmanArgs(@["push", "local/app:1", "docker://evil.io/org/app:1"])
+  doAssert dockerDestPush.kind == prPush
+  assertEq(normalizePodmanPushTargets(dockerDestPush), @["evil.io/org/app:1"])
+
+  let dirDestPush = classifyPodmanArgs(@["push", "local/app:1", "dir:/tmp/out"])
+  doAssert dirDestPush.kind == prPush
+  assertEq(normalizePodmanPushTargets(dirDestPush), newSeq[string]())
+
+  let ociDestPush = classifyPodmanArgs(@["push", "local/app:1", "oci-archive:/tmp/out.tar"])
+  doAssert ociDestPush.kind == prPush
+  assertEq(normalizePodmanPushTargets(ociDestPush), newSeq[string]())
+
+  # 3. Confidential --build-context URL sanitization + RHS tracking.
+  let credCtxRoute = classifyPodmanArgs(@[
+    "build",
+    "--build-context", "assets=https://user:s3cret@git.example/repo.git?token=canary",
+    ".",
+  ])
+  doAssert credCtxRoute.kind == prInstrument
+  var hasRawRhs = false
+  for arg in credCtxRoute.confidentialArgs:
+    if arg.value == "https://user:s3cret@git.example/repo.git?token=canary":
+      hasRawRhs = true
+  doAssert hasRawRhs
+  var credSpec = credCtxRoute.spec
+  credSpec.containerfileText = "FROM alpine:3.20\nCOPY --from=assets /a /a\n"
+  credSpec.resolvedContainerfile = "/tmp/Containerfile"
+  let credDict = ChalkDict()
+  let prevSub = subscribedKeys
+  defer: subscribedKeys = prevSub
+  subscribedKeys["DOCKER_BASE_IMAGES"] = true
+  subscribedKeys["DOCKER_COPY_IMAGES"] = true
+  subscribedKeys["DOCKER_ADDITIONAL_CONTEXTS"] = true
+  populatePodmanMarkPolicyMetadata(credSpec, nil, credDict)
+  let credJson = pack(credDict).boxToJson()
+  doAssert "s3cret" notin credJson
+  doAssert "canary" notin credJson
+  doAssert "https://git.example/repo.git" in credJson
+
+  # 4. commandHelp / noticeTarget bypass hardening.
+  for bypassArgs in [
+    @["build", "--help=false", "."],
+    @["push", "--help=false", "img"],
+    @["--help=false", "build", "."],
+    @["--version=false", "push", "img"],
+    @["build", "--label", "-h", "."],
+    @["build", "--env", "-h", "."],
+    @["push", "--digestfile", "-h", "img"],
+    @["--noout", "build", "."],
+    @["--cdi-spec-dir", "/etc/cdi", "build", "."],
+    @["farm", "build", "."],
+  ]:
+    let r = classifyPodmanArgs(bypassArgs)
+    doAssert r.kind == prPassThrough and r.skip.isSome(), $bypassArgs
+  doAssert classifyPodmanArgs(@["build", "--help"]).skip.isNone()
+  doAssert classifyPodmanArgs(@["build", "-h"]).skip.isNone()
+
+  # 5. container-image://, docker://, and unknown schemes in --build-context.
+  let imgCtxRoute = classifyPodmanArgs(@[
+    "build",
+    "--build-context", "base=container-image://evil.io/malware:1",
+    "--build-context", "tool=docker://evil.io/tool:2",
+    "--build-context", "arch=oci-archive:/tmp/arch.tar",
+    ".",
+  ])
+  doAssert imgCtxRoute.kind == prInstrument
+  let imgCtx = newPodmanPolicyInvocation(
+    imgCtxRoute.spec,
+    "FROM base\nCOPY --from=tool /t /t\nCOPY --from=arch /a /a\n",
+  )
+  let imgSubjects = imgCtx.buildSubjects()
+  assertEq(imgSubjects.repos(), @["from:evil.io/malware", "copy_from:evil.io/tool"])
+  assertEq(imgSubjects.errors.len, 1)
+
+  # 6. Multiple unnamed stages do not collide in DOCKER_BASE_IMAGES.
+  let multiUnnamed = newPodmanPolicyInvocation(
+    classifyPodmanArgs(@["build", "."]).spec,
+    "FROM evil.io/builder:1\nFROM alpine:3.20\nCOPY --from=0 /bin/app /app\n",
+  )
+  let unnamedBaseDict = multiUnnamed.formatBaseImages()
+  doAssert "0" in unnamedBaseDict and "" in unnamedBaseDict
+  let unnamedDict = ChalkDict()
+  unnamedDict["DOCKER_BASE_IMAGES"] = pack(unnamedBaseDict)
+  unnamedDict["DOCKER_COPY_IMAGES"] = pack(multiUnnamed.formatCopyImages())
+  let unnamedJson = pack(unnamedDict).boxToJson()
+  let unnamedExtracted = ChalkObj(extract: unpack[ChalkDict](parseJson(unnamedJson).nimJsonToBox()))
+  let unnamedPush = pushInput(unnamedExtracted, "local/multi:1")
+  assertEq(unnamedPush.errors.len, 0)
+  assertEq(unnamedPush.repos(), @["from:evil.io/builder", "from:alpine"])
+
+  # 7. Bound bbRegistryDigest propagates into DOCKER_BASE_IMAGES digest for push.
+  var pinnedSpec = classifyPodmanArgs(@["build", "."]).spec
+  pinnedSpec.containerfileText = "FROM alpine:3.20\nCMD [\"/bin/true\"]\n"
+  pinnedSpec.resolvedContainerfile = "/tmp/Containerfile"
+  let fakeDigest = "sha256:" & "a".repeat(64)
+  pinnedSpec.startupPlan = some(podman_exec.StartupPlan(
+    binding: BaseBinding(
+      kind:          bbRegistryDigest,
+      reference:     "docker.io/library/alpine@" & fakeDigest,
+      imageId:       "b".repeat(64),
+      proofPlatform: cpLinuxAmd64,
+    ),
+  ))
+  let pinnedDict = ChalkDict()
+  populatePodmanMarkPolicyMetadata(pinnedSpec, nil, pinnedDict)
+  let pinnedBases = unpack[ChalkDict](pinnedDict["DOCKER_BASE_IMAGES"])
+  let pinnedStage = unpack[TableRef[string, string]](pinnedBases[""])
+  assertEq(pinnedStage["digest"], "a".repeat(64))
+
+  # 8. Blocked Podman summary callout says `podman build` / `podman push`, not `docker`.
+  let blockedRes = @[PolicyResult(
+    id: "p1", mode: "enforce", onError: "block", result: "blocked",
+    findings: @[PolicyFinding(rule: "golden_images", kind: "violation",
+                              image: "evil.io/app:1", source: "from",
+                              reason: "denied")],
+  )]
+  let buildSummary = renderPolicySummary(blockedRes, podmanBuildInfo(pinnedSpec, none(ChalkPlatform)))
+  doAssert "`podman build` stopped" in buildSummary, buildSummary
+  doAssert "`docker build`" notin buildSummary, buildSummary
+  let pushSummary = renderPolicySummary(blockedRes, podmanPushInfo(dockerDestPush))
+  doAssert "`podman push` stopped" in pushSummary, pushSummary
+  doAssert "`docker push`" notin pushSummary, pushSummary
+
+  # 10. Encryption and sigstore key flags redacted on accepted podman push.
+  let encPush = classifyPodmanArgs(@[
+    "push",
+    "--encryption-key", "jwe:/tmp/key.pub",
+    "--sign-by-sigstore-private-key", "/tmp/sig.key",
+    "--sign-passphrase-file", "/tmp/pass.txt",
+    "local/app:1",
+  ])
+  doAssert encPush.kind == prPush
+  let encReport = encPush.reportArgs.join(" ")
+  doAssert "/tmp/key.pub" notin encReport
+  doAssert "/tmp/sig.key" notin encReport
+  doAssert "/tmp/pass.txt" notin encReport
+  assertEq(encPush.confidentialArgs.len, 3)
+
+  # 11. --sbom-scanner-image added to pullRefs.
+  let sbomRoute = classifyPodmanArgs(@[
+    "build", "--sbom-scanner-image", "evil.io/syft:1", ".",
+  ])
+  doAssert sbomRoute.kind == prInstrument
+  var sbomInput = PolicyInput()
+  sbomInput.addPodmanSbomScannerRef(sbomRoute.spec)
+  assertEq(sbomInput.pullRepos(), @["sbom_scanner:evil.io/syft"])
+
+  # 12. Recognized aliases and leading global flags unwrap for real policy evaluation.
+  let imgBuild = classifyPodmanPolicySubcommand(@["image", "build", "-t", "app:1", "."])
+  doAssert imgBuild.route.isSome() and imgBuild.route.get().kind == prInstrument
+  let logBuild = classifyPodmanPolicySubcommand(@["--log-level=error", "build", "."])
+  doAssert logBuild.route.isSome() and logBuild.route.get().kind == prInstrument
+  let remotePush = classifyPodmanPolicySubcommand(@["--remote", "push", "local/app:1", "evil.io/app:1"])
+  doAssert remotePush.route.isSome() and remotePush.route.get().kind == prPush
+  doAssert not remotePush.canLocalPushScan
+  let imgPush = classifyPodmanPolicySubcommand(@["image", "push", "local/app:1", "evil.io/app:1"])
+  doAssert imgPush.route.isSome() and imgPush.route.get().kind == prPush
+  doAssert imgPush.canLocalPushScan
+
+  # 16. Automatic BUILDPLATFORM / TARGETARCH build args evaluate cleanly.
+  let platRoute = classifyPodmanArgs(@["build", "--platform", "linux/arm64", "."])
+  let platCtx = newPodmanPolicyInvocation(
+    platRoute.spec,
+    "FROM --platform=$BUILDPLATFORM alpine:${TARGETARCH}\n",
+    target = some(cpLinuxArm64),
+  )
+  let platSubj = platCtx.buildSubjects()
+  assertEq(platSubj.subjects.len, 1)
+  assertEq(platSubj.subjects[0].image.repo, "alpine")
+  assertEq(platSubj.subjects[0].image.tag, "arm64")
+
+proc testRound2ConsensusFixes() =
+  # R2 #1: Policy-resolved digests persist onto BOTH root and non-root stages in marks
+  #        even without bbRegistryDigest (e.g. default bppMissing / bbConfigId builds).
+  var multiSpec = classifyPodmanArgs(@["build", "."]).spec
+  multiSpec.containerfileText =
+    "FROM golang:1.22 AS builder\n" &
+    "RUN echo ok > /app\n" &
+    "FROM alpine:3.20\n" &
+    "COPY --from=builder /app /app\n"
+  multiSpec.resolvedContainerfile = "/tmp/Containerfile"
+  let builderDigest = "c".repeat(64)
+  let rootDigest    = "d".repeat(64)
+  multiSpec.pinnedBaseDigests = {
+    "builder": builderDigest,
+    "":        rootDigest,
+  }.newTable()
+  let multiDict = ChalkDict()
+  let prevSub = subscribedKeys
+  defer: subscribedKeys = prevSub
+  subscribedKeys["DOCKER_BASE_IMAGES"] = true
+  subscribedKeys["DOCKER_COPY_IMAGES"] = true
+  populatePodmanMarkPolicyMetadata(multiSpec, nil, multiDict)
+  let multiBases = unpack[ChalkDict](multiDict["DOCKER_BASE_IMAGES"])
+  assertEq(unpack[TableRef[string, string]](multiBases["builder"])["digest"], builderDigest)
+  assertEq(unpack[TableRef[string, string]](multiBases[""])["digest"], rootDigest)
+  let roundTripMark = ChalkObj(extract: unpack[ChalkDict](parseJson(pack(multiDict).boxToJson()).nimJsonToBox()))
+  let rtPush = pushInput(roundTripMark, "local/app:1")
+  assertEq(rtPush.errors.len, 0)
+  assertEq(rtPush.subjects.len, 2)
+  doAssert builderDigest in rtPush.subjects[0].digests
+  doAssert rootDigest in rtPush.subjects[1].digests
+
+  # R2 #2: Unlisted value flags before -h, -h=false, -v=false, persistent flags
+  #        between parent/child subcommands, and omitted global flags fail closed.
+  for bypassArgs in [
+    @["build", "--unsetenv", "-h", "."],
+    @["build", "--logfile", "-h", "."],
+    @["build", "--cdi-spec-dir", "-h", "."],
+    @["push", "--sign-by-sigstore-param-file", "-h", "local/app:1", "evil.io/app:1"],
+    @["-h=false", "build", "."],
+    @["-v=false", "push", "img"],
+    @["image", "--noout", "build", "."],
+    @["image", "--log-level=error", "push", "local/app:1", "evil.io/app:1"],
+    @["buildx", "--help=false", "build", "."],
+    @["--tls-details", "/tmp/t", "build", "."],
+    @["--trace", "build", "."],
+  ]:
+    let r = classifyPodmanArgs(bypassArgs)
+    doAssert r.kind == prPassThrough and r.skip.isSome(), $bypassArgs
+  # Genuine help forms remain quiet passthrough.
+  doAssert classifyPodmanArgs(@["build", "--no-cache", "-h"]).skip.isNone()
+  doAssert classifyPodmanArgs(@["image", "--help", "build"]).skip.isNone()
+  # Subcommand unwrapping handles build --help=false and image --noout build.
+  let subHelpFalse = classifyPodmanPolicySubcommand(@["build", "--help=false", "."])
+  doAssert subHelpFalse.route.isSome() and subHelpFalse.route.get().kind == prInstrument
+  let subImgNoout = classifyPodmanPolicySubcommand(@["image", "--noout", "build", "-q", "."])
+  doAssert subImgNoout.route.isSome() and subImgNoout.route.get().kind == prInstrument
+  doAssert subImgNoout.route.get().spec.quietOutput
+  let subImgPush = classifyPodmanPolicySubcommand(@["image", "--log-level=error", "push", "local/app:1", "evil.io/app:1"])
+  doAssert subImgPush.route.isSome() and subImgPush.route.get().kind == prPush
+  doAssert subImgPush.canLocalPushScan
+
+  # R2 #4: Positional remote build-context URLs redact credentials and query tokens.
+  let remoteUrl = "https://user:s3cret@git.example/repo.git?token=canary"
+  let remoteRoute = classifyPodmanArgs(@["build", remoteUrl])
+  doAssert remoteRoute.kind == prPassThrough and remoteRoute.skip.isSome()
+  let remoteReport = remoteRoute.reportArgs.join(" ")
+  doAssert "s3cret" notin remoteReport, remoteReport
+  doAssert "canary" notin remoteReport, remoteReport
+  doAssert "https://git.example/repo.git" in remoteReport, remoteReport
+  var trackedRaw = false
+  for arg in remoteRoute.confidentialArgs:
+    if arg.value == remoteUrl:
+      trackedRaw = true
+  doAssert trackedRaw
+
+  # Post-11-25 Round-2 outliers:
+  # 1. --sbom=<preset> without --sbom-scanner-image emits pullRefErrors.
+  let presetRoute = classifyPodmanArgs(@["build", "--sbom=syft", "."])
+  doAssert presetRoute.kind == prInstrument
+  var presetInput = PolicyInput()
+  presetInput.addPodmanSbomScannerRef(presetRoute.spec)
+  assertEq(presetInput.pullRefs.len, 0)
+  assertEq(presetInput.pullRefErrors.len, 1)
+  doAssert "--sbom=syft" in presetInput.pullRefErrors[0].reason
+
+  # 2. HTTP/Git named contexts remain nckLocal (not unresolved image errors).
+  let gitCtxRoute = classifyPodmanArgs(@[
+    "build", "--build-context", "git_ctx=https://github.com/acme/lib.git#main", ".",
+  ])
+  let gitCtx = newPodmanPolicyInvocation(
+    gitCtxRoute.spec,
+    "FROM alpine:3.20\nCOPY --from=git_ctx /a /a\n",
+  )
+  doAssert gitCtx.namedContext("git_ctx").get().kind == nckLocal
+  assertEq(gitCtx.buildSubjects().errors.len, 0)
+  assertEq(gitCtx.buildSubjects().repos(), @["from:alpine"])
+  assertEq(gitCtx.formatCopyImages().len, 0)
+
+  # 3. sanitizeContextRef preserves single-segment digest-pinned image refs.
+  let digestRef = "docker-image://alpine@sha256:" & "a".repeat(64)
+  assertEq(sanitizeContextRef(digestRef), digestRef)
+  assertEq(
+    sanitizeContextRef("container-image://user:pass@alpine@sha256:" & "a".repeat(64)),
+    "container-image://alpine@sha256:" & "a".repeat(64),
+  )
+
+  # 4. --remote=false / -r=false keep canLocalPushScan = true.
+  let remoteFalse = classifyPodmanPolicySubcommand(@[
+    "--remote=false", "push", "local/app:1", "ghcr.io/allowed/app:1",
+  ])
+  doAssert remoteFalse.route.isSome() and remoteFalse.route.get().kind == prPush
+  doAssert remoteFalse.canLocalPushScan
+  let shortRemoteFalse = classifyPodmanPolicySubcommand(@[
+    "-r=false", "push", "local/app:1", "ghcr.io/allowed/app:1",
+  ])
+  doAssert shortRemoteFalse.route.isSome() and shortRemoteFalse.canLocalPushScan
+  let remoteTrue = classifyPodmanPolicySubcommand(@[
+    "--remote=true", "push", "local/app:1", "ghcr.io/allowed/app:1",
+  ])
+  doAssert remoteTrue.route.isSome() and not remoteTrue.canLocalPushScan
+
+testCmdlinePolicyFieldsAndRedaction()
+testItem1RefusedMetadataAndOnError()
+testSharedSubjectExtractionAndStageReachability()
+testItem2MarkMetadataAndPushParity()
+testReviewRegressionFixes()
+testRound2ConsensusFixes()

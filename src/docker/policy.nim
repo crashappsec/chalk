@@ -24,7 +24,7 @@ proc pushInfo(ctx: DockerInvocation): ChalkDict =
   result["command"] = pack("push")
   result["tags"] = pack(@[ctx.foundImage])
 
-proc gitOriginRepo(path: string): string =
+proc gitOriginRepo*(path: string): string =
   ## the same origin chalk reports as ORIGIN_URI for `path`
   try:
     let worktree = gitDiscoverWorkTree(path)
@@ -59,7 +59,7 @@ proc commandRepo(ctx: DockerInvocation): string =
 proc repoResolver(ctx: DockerInvocation): PolicyRepoResolver =
   return proc(): string = ctx.commandRepo()
 
-proc repoPathResolver(): proc(dir: string): Option[string] =
+proc repoPathResolver*(): proc(dir: string): Option[string] =
   ## `PolicyInput.repoPath`: a directory within the git work tree it is in,
   ## unless that is a checkout of another repository than the CI job's
   var paths = initTable[string, Option[string]]()
@@ -91,12 +91,13 @@ proc repoPathResolver(): proc(dir: string): Option[string] =
           result = some(path)
     paths[dir] = result
 
-proc isImageContext(value: string): bool =
+proc isImageContext*(value: string): bool =
   ## named contexts that are images or other stages, which image rules check
-  value.startsWith("docker-image://") or value.startsWith("oci-layout://") or
+  value.startsWith("docker-image://") or value.startsWith("container-image://") or
+    value.startsWith("docker://") or value.startsWith("oci-layout://") or
     value.startsWith("target:")
 
-proc localDir(path: string): string =
+proc localDir*(path: string): string =
   ## `path` when it is a local directory, as opposed to a URL or a stdin context
   if path in ["", "-"] or "://" in path or isImageContext(path) or isGitContext(path):
     return ""
@@ -105,7 +106,7 @@ proc localDir(path: string): string =
     return resolved
   return ""
 
-proc contextError(what, value: string): PolicyFinding =
+proc contextError*(what, value: string): PolicyFinding =
   newSubjectFinding("", "error", value, what & " cannot be checked by build context rules")
 
 proc buildArgIsTrue(ctx: DockerInvocation, name: string): bool =
@@ -189,7 +190,7 @@ proc addPolicyDockerfile*(input: var PolicyInput, ctx: DockerInvocation) =
   if ctx.dockerFileLoc == stdinIndicator:
     input.stdinDockerfile = ctx.inDockerFile
 
-proc addCommandInput(input: var PolicyInput, command: string, pushTargets: seq[string]) =
+proc addCommandInput*(input: var PolicyInput, command: string, pushTargets: seq[string]) =
   input.command     = command
   input.pushTargets = pushTargets
 

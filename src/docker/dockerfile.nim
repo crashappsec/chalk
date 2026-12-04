@@ -409,20 +409,35 @@ proc evalOneVarSub(ctx:    DockerParse,
                    sub:    VarSub,
                    errors: var seq[string]): string =
   let name = sub.name.toUpperAscii()
-  if name in ctx.envs:
-    if sub.plus:
-      return ctx.evalSubstitutions(sub.default.get(), errors)
-    else:
-      return ctx.nestedSubstitution(ctx.envs[name], errors)
-
+  var
+    found = false
+    val   = ""
+  if sub.name in ctx.envs:
+    found = true
+    val   = ctx.envs[sub.name]
+  elif name in ctx.envs:
+    found = true
+    val   = ctx.envs[name]
+  elif sub.name in ctx.args:
+    found = true
+    val   = ctx.args[sub.name]
   elif name in ctx.args:
+    found = true
+    val   = ctx.args[name]
+
+  if found:
     if sub.plus:
+      if val != "":
+        return ctx.evalSubstitutions(sub.default.get(), errors)
+      return ""
+    if sub.minus and val == "":
       return ctx.evalSubstitutions(sub.default.get(), errors)
-    else:
-      return ctx.nestedSubstitution(ctx.args[name], errors)
+    return ctx.nestedSubstitution(val, errors)
 
   if sub.minus:
     return ctx.evalSubstitutions(sub.default.get(), errors)
+  if sub.plus:
+    return ""
 
   errors.add("Variable '" & name & "' was not set; using the empty string.")
 
@@ -819,8 +834,6 @@ proc topLevelLex(ctx: DockerParse) =
 proc baseDockerParse(s: Stream): DockerParse =
   result = DockerParse(stream: s, sourceLines: s.readAll().splitLines(),
                        currentEscape: Rune('\\'))
-  for k, v in envPairs():
-    result.envs[k] = v
   result.topLevelLex()
 
 template firstFromCheck() =
@@ -1201,6 +1214,68 @@ proc contextKey(name: string): string =
   except CatchableError:
     return ""
 
+proc isDigestSuffix(afterAt: string): bool =
+  for algo in ["sha256:", "sha512:", "sha384:", "blake3:"]:
+    if afterAt.startsWith(algo):
+      return true
+  return false
+
+proc sanitizeContextRef*(value: string): string =
+  ## Strip URL userinfo (`user:pass@`) and query strings (`?token=...`) from
+  ## named build-context references while preserving local paths, digest-pinned
+  ## image refs (`docker-image://alpine@sha256:...`), and git `#ref:subdir`
+  ## fragments.
+  result = value
+  let scheme = result.find("://")
+  if scheme >= 0:
+    let
+      start = scheme + 3
+      slash = result.find('/', start)
+      qmark = result.find('?', start)
+      hash  = result.find('#', start)
+    var authEnd = len(result)
+    for pos in [slash, qmark, hash]:
+      if pos >= 0 and pos < authEnd:
+        authEnd = pos
+    let authority = result[start ..< authEnd]
+    var at = authority.rfind('@')
+    # Single-segment digest-pinned image refs like `docker-image://alpine@sha256:...`
+    # have no `/` before `@sha256:`; do not mistake the digest separator for userinfo.
+    if at >= 0 and isDigestSuffix(authority[at + 1 .. ^1]):
+      at = authority[0 ..< at].rfind('@')
+    if at >= 0:
+      result = result[0 ..< start] & result[start + at + 1 .. ^1]
+    let q = result.find('?')
+    if q >= 0:
+      let h = result.find('#', q)
+      if h >= 0:
+        result = result[0 ..< q] & result[h .. ^1]
+      else:
+        result = result[0 ..< q]
+
+const
+  imageContextPrefixes = [
+    "docker-image://",
+    "container-image://",
+    "docker://",
+  ]
+  localUrlContextPrefixes = [
+    "http://",
+    "https://",
+    "git://",
+    "ssh://",
+  ]
+  unresolvedContextPrefixes = [
+    "oci-layout://",
+    "target:",
+    "oci-archive:",
+    "docker-archive:",
+    "containers-storage:",
+    "docker-daemon:",
+    "oci:",
+    "dir:",
+  ]
+
 proc namedContext*(ctx: DockerInvocation, name: string): Option[NamedContext] =
   ## Never raises: unsupported context values are reported as unresolved
   ## so callers outside the policy error boundary stay safe.
@@ -1214,14 +1289,31 @@ proc namedContext*(ctx: DockerInvocation, name: string): Option[NamedContext] =
     if k != key and not k.startsWith(key & "::"):
       continue
     var context = NamedContext(name: k, value: value, kind: nckLocal)
-    if value.startsWith("docker-image://"):
-      try:
-        context.image = parseImage(value["docker-image://".len .. ^1], defaultTag = "")
-        context.kind = if context.image.repo == "": nckUnresolved else: nckImage
-      except CatchableError:
-        context.kind = nckUnresolved
-    elif value.startsWith("oci-layout://"):
-      context.kind = nckUnresolved
+    var matchedImage = false
+    for prefix in imageContextPrefixes:
+      if value.startsWith(prefix):
+        matchedImage = true
+        try:
+          context.image = parseImage(value[prefix.len .. ^1], defaultTag = "")
+          context.kind = if context.image.repo == "": nckUnresolved else: nckImage
+        except CatchableError:
+          context.kind = nckUnresolved
+        break
+    if not matchedImage:
+      var isLocalUrl = false
+      for prefix in localUrlContextPrefixes:
+        if value.startsWith(prefix):
+          isLocalUrl = true
+          break
+      if not isLocalUrl:
+        var unresolved = "://" in value
+        if not unresolved:
+          for prefix in unresolvedContextPrefixes:
+            if value.startsWith(prefix):
+              unresolved = true
+              break
+        if unresolved:
+          context.kind = nckUnresolved
     return some(context)
   return none(NamedContext)
 
@@ -1300,7 +1392,7 @@ proc baseImageInfo(ctx: DockerInvocation, section: DockerFileSection): BaseImage
 
 proc addImageFields[T](result: var T, image: DockerImage, context: Option[NamedContext]) =
   if context.isSome():
-    result["named_context"] = context.get().value
+    result["named_context"] = sanitizeContextRef(context.get().value)
   if not image.exists():
     # unresolved context: there is no image identity to record
     result["uri"] = ""
@@ -1334,11 +1426,24 @@ proc formatBaseImage(ctx: DockerInvocation, section: DockerFileSection, built: b
     if metadata != "":
       result["metadata_id"]   = metadata
 
+proc stageDictKey*(sections: seq[DockerFileSection], idx: int): string =
+  let alias = sections[idx].alias
+  if alias != "":
+    return alias
+  var lastUnnamed = -1
+  for i, s in sections:
+    if s.alias == "":
+      lastUnnamed = i
+  if idx == lastUnnamed:
+    return ""
+  return $idx
+
 proc formatBaseImages*(ctx: DockerInvocation, allStages = false): ChalkDict =
   result = ChalkDict()
   let built = ctx.builtDockerSections(allStages)
-  for section in ctx.dfSections:
-    result[section.alias] = pack(ctx.formatBaseImage(section, section in built))
+  for idx, section in ctx.dfSections:
+    let key = stageDictKey(ctx.dfSections, idx)
+    result[key] = pack(ctx.formatBaseImage(section, section in built))
 
 proc formatCopyImage(ctx: DockerInvocation, frm: string): ChalkDict =
   var fields = newTable[string, string]()
@@ -1371,7 +1476,7 @@ proc copiesFromImage(ctx: DockerInvocation, frm: string): bool =
 proc formatCopyImages*(ctx: DockerInvocation): ChalkDict =
   ## RUN --mount=from= sources are recorded too, as push checks them like COPY --from
   result = ChalkDict()
-  for section in ctx.dfSections:
+  for idx, section in ctx.dfSections:
     var copies: seq[ChalkDict] = @[]
     for copy in section.copies:
       if not ctx.copiesFromImage(copy.frm):
@@ -1387,7 +1492,7 @@ proc formatCopyImages*(ctx: DockerInvocation): ChalkDict =
       item["mount"] = pack(true)
       copies.add(item)
     if len(copies) > 0:
-      result[section.alias] = pack(copies)
+      result[stageDictKey(ctx.dfSections, idx)] = pack(copies)
 
 let defaultShellJson* = `%*`(["/bin/sh", "-c"])
 
