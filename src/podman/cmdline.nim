@@ -115,7 +115,12 @@ proc rememberLeadingFlag(target: var Option[SafeFlagName], raw: string) =
     target = safeFlagName(raw)
 
 proc isStoreOrRemoteFlag(cur: string): bool =
+  for flag in ["-r", "--remote"]:
+    if cur == flag or cur.startsWith(flag & "="):
+      return isTrueBoolFlag(cur, flag)
   for flag in podmanStoreOrRemoteFlags:
+    if flag in ["-r", "--remote"]:
+      continue
     if cur == flag or cur.startsWith(flag & "=") or
        (flag == "-c" and cur.startsWith("-c") and len(cur) > 2):
       return true

@@ -1214,10 +1214,17 @@ proc contextKey(name: string): string =
   except CatchableError:
     return ""
 
+proc isDigestSuffix(afterAt: string): bool =
+  for algo in ["sha256:", "sha512:", "sha384:", "blake3:"]:
+    if afterAt.startsWith(algo):
+      return true
+  return false
+
 proc sanitizeContextRef*(value: string): string =
   ## Strip URL userinfo (`user:pass@`) and query strings (`?token=...`) from
-  ## named build-context references while preserving local paths, image refs,
-  ## and git `#ref:subdir` fragments.
+  ## named build-context references while preserving local paths, digest-pinned
+  ## image refs (`docker-image://alpine@sha256:...`), and git `#ref:subdir`
+  ## fragments.
   result = value
   let scheme = result.find("://")
   if scheme >= 0:
@@ -1230,9 +1237,12 @@ proc sanitizeContextRef*(value: string): string =
     for pos in [slash, qmark, hash]:
       if pos >= 0 and pos < authEnd:
         authEnd = pos
-    let
-      authority = result[start ..< authEnd]
-      at        = authority.rfind('@')
+    let authority = result[start ..< authEnd]
+    var at = authority.rfind('@')
+    # Single-segment digest-pinned image refs like `docker-image://alpine@sha256:...`
+    # have no `/` before `@sha256:`; do not mistake the digest separator for userinfo.
+    if at >= 0 and isDigestSuffix(authority[at + 1 .. ^1]):
+      at = authority[0 ..< at].rfind('@')
     if at >= 0:
       result = result[0 ..< start] & result[start + at + 1 .. ^1]
     let q = result.find('?')
@@ -1248,6 +1258,12 @@ const
     "docker-image://",
     "container-image://",
     "docker://",
+  ]
+  localUrlContextPrefixes = [
+    "http://",
+    "https://",
+    "git://",
+    "ssh://",
   ]
   unresolvedContextPrefixes = [
     "oci-layout://",
@@ -1284,14 +1300,20 @@ proc namedContext*(ctx: DockerInvocation, name: string): Option[NamedContext] =
           context.kind = nckUnresolved
         break
     if not matchedImage:
-      var unresolved = "://" in value
-      if not unresolved:
-        for prefix in unresolvedContextPrefixes:
-          if value.startsWith(prefix):
-            unresolved = true
-            break
-      if unresolved:
-        context.kind = nckUnresolved
+      var isLocalUrl = false
+      for prefix in localUrlContextPrefixes:
+        if value.startsWith(prefix):
+          isLocalUrl = true
+          break
+      if not isLocalUrl:
+        var unresolved = "://" in value
+        if not unresolved:
+          for prefix in unresolvedContextPrefixes:
+            if value.startsWith(prefix):
+              unresolved = true
+              break
+        if unresolved:
+          context.kind = nckUnresolved
     return some(context)
   return none(NamedContext)
 

@@ -1230,6 +1230,56 @@ def run_all() -> None:
             assert "s3cret" not in blob, blob
             assert "canary" not in blob, blob
 
+        # 13e. --sbom=syft without --sbom-scanner-image blocks under registries pull rules
+        #      with on_error=block, while not blocking golden_images-only policies.
+        reg_block_cfg = (
+            "policy {\n"
+            '  mode: "enforce"\n'
+            '  on_error: "block"\n'
+            "  registries {\n"
+            "    enabled: true\n"
+            '    pull_allowed: [("glob", "docker.io/library/*")]\n'
+            "  }\n"
+            "}\n"
+        )
+        res_sbom_preset_block = invoke(
+            root,
+            fake_dir,
+            "r2_sbom_preset_registries_blocked",
+            ["build", "--sbom=syft", "__CTX__"],
+            reg_block_cfg,
+            containerfile='FROM alpine:3.20\nCMD ["/bin/true"]\n',
+        )
+        assert res_sbom_preset_block["returncode"] == 1, res_sbom_preset_block
+        assert len(build_calls(res_sbom_preset_block)) == 0, res_sbom_preset_block[
+            "calls"
+        ]
+
+        res_sbom_preset_golden = invoke(
+            root,
+            fake_dir,
+            "r2_sbom_preset_golden_pass",
+            ["build", "--sbom=syft", "__CTX__"],
+            golden_policy(mode="enforce", on_error="block"),
+            containerfile='FROM alpine:3.20\nCMD ["/bin/true"]\n',
+        )
+        assert res_sbom_preset_golden["returncode"] == 0, res_sbom_preset_golden
+
+        # 13f. --remote=false push still scans local mark and catches banned base image
+        #      even under on_error=allow.
+        res_remote_false_push = invoke(
+            root,
+            fake_dir,
+            "r2_remote_false_push_scans_mark",
+            ["--remote=false", "push", "local/app:1", "ghcr.io/allowed/app:1"],
+            golden_policy(mode="enforce", on_error="allow"),
+            scan_mark=banned_copy_mark,
+        )
+        assert res_remote_false_push["returncode"] == 1, res_remote_false_push
+        assert len(push_calls(res_remote_false_push)) == 0, res_remote_false_push[
+            "calls"
+        ]
+
     print("ALL PODMAN POLICY INTEGRATION TESTS PASSED")
 
 

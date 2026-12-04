@@ -277,6 +277,14 @@ proc pinPodmanBuildSectionBaseImages(ctx: DockerInvocation,
 proc addPodmanSbomScannerRef*(input: var PolicyInput,
                               spec: podman_types.PodmanBuildSpec) =
   if spec.sbom.scannerImage == "":
+    if spec.sbom.preset != "":
+      # Native `--sbom=<preset>` selects a scanner image from host Buildah
+      # configuration at runtime; record a pullRefError so `policy.registries`
+      # pull rules evaluate it under `policy.on_error` rather than passing silently.
+      input.pullRefErrors.add(collectionError(
+        "cannot determine scanner image for --sbom=" & spec.sbom.preset &
+        " without --sbom-scanner-image",
+      ))
     return
   let img = parseImage(spec.sbom.scannerImage, defaultTag = "")
   var digests: seq[string]
@@ -363,7 +371,8 @@ proc addPodmanPolicyContexts*(input: var PolicyInput,
 
 proc evaluatePodmanBuildPolicies*(spec: var podman_types.PodmanBuildSpec,
                                   target: Option[ChalkPlatform] = none(ChalkPlatform),
-                                  exe = "") =
+                                  exe = "",
+                                  initErr = "") =
   if not podmanPolicyEnabled():
     return
   let allStages = not spec.skipUnusedStages.get(true)
@@ -392,6 +401,10 @@ proc evaluatePodmanBuildPolicies*(spec: var podman_types.PodmanBuildSpec,
     if needsBaseDigest:
       ctx.pinPodmanBuildSectionBaseImages(capturedSpec, exe)
     result = ctx.buildSubjects(allStages = allStages)
+    if initErr != "":
+      # Keep evaluating image and registry subjects even when host collection
+      # initialization failed, while still surfacing the error for on_error=block.
+      result.errors.add(collectionError(initErr))
     result.addPullRefs(ctx)
     result.addPodmanSbomScannerRef(capturedSpec)
     result.addCommandInput("build", ctx.buildPushTargets())

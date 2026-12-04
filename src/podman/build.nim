@@ -310,37 +310,28 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
       let ctxDirs = podmanContextDirs(spec)
       if len(ctxDirs) > 0:
         setContextDirectories(ctxDirs)
+      var initErr = ""
       try:
         initCollection()
         collectionInitialized = true
       except CatchableError:
+        initErr = "could not initialize build collection: " & getCurrentExceptionMsg()
+      try:
+        evaluatePodmanBuildPolicies(spec, spec.requestedPlatform, exe, initErr = initErr)
+      except PolicyViolation as e:
+        podmanPolicyBlocked(reportArgs, confidentialArgs,
+                            spec.quietOutput, e.msg)
+      except CatchableError as e:
         try:
           evaluateFailedPodmanPolicies(
             "build",
-            "could not initialize build collection: " & getCurrentExceptionMsg(),
+            e.msg,
             podmanBuildInfo(spec, spec.requestedPlatform),
             spec.contextArg,
           )
-        except PolicyViolation as e:
+        except PolicyViolation as pe:
           podmanPolicyBlocked(reportArgs, confidentialArgs,
-                              spec.quietOutput, e.msg)
-      if not policyEvaluated:
-        try:
-          evaluatePodmanBuildPolicies(spec, spec.requestedPlatform, exe)
-        except PolicyViolation as e:
-          podmanPolicyBlocked(reportArgs, confidentialArgs,
-                              spec.quietOutput, e.msg)
-        except CatchableError as e:
-          try:
-            evaluateFailedPodmanPolicies(
-              "build",
-              e.msg,
-              podmanBuildInfo(spec, spec.requestedPlatform),
-              spec.contextArg,
-            )
-          except PolicyViolation as pe:
-            podmanPolicyBlocked(reportArgs, confidentialArgs,
-                                spec.quietOutput, pe.msg)
+                              spec.quietOutput, pe.msg)
 
     if route.kind == prInstrument:
       evaluateParsedBuildPolicy(route.spec, route.reportArgs, route.confidentialArgs)

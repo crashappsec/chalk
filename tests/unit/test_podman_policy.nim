@@ -527,6 +527,52 @@ proc testRound2ConsensusFixes() =
       trackedRaw = true
   doAssert trackedRaw
 
+  # Post-11-25 Round-2 outliers:
+  # 1. --sbom=<preset> without --sbom-scanner-image emits pullRefErrors.
+  let presetRoute = classifyPodmanArgs(@["build", "--sbom=syft", "."])
+  doAssert presetRoute.kind == prInstrument
+  var presetInput = PolicyInput()
+  presetInput.addPodmanSbomScannerRef(presetRoute.spec)
+  assertEq(presetInput.pullRefs.len, 0)
+  assertEq(presetInput.pullRefErrors.len, 1)
+  doAssert "--sbom=syft" in presetInput.pullRefErrors[0].reason
+
+  # 2. HTTP/Git named contexts remain nckLocal (not unresolved image errors).
+  let gitCtxRoute = classifyPodmanArgs(@[
+    "build", "--build-context", "git_ctx=https://github.com/acme/lib.git#main", ".",
+  ])
+  let gitCtx = newPodmanPolicyInvocation(
+    gitCtxRoute.spec,
+    "FROM alpine:3.20\nCOPY --from=git_ctx /a /a\n",
+  )
+  doAssert gitCtx.namedContext("git_ctx").get().kind == nckLocal
+  assertEq(gitCtx.buildSubjects().errors.len, 0)
+  assertEq(gitCtx.buildSubjects().repos(), @["from:alpine"])
+  assertEq(gitCtx.formatCopyImages().len, 0)
+
+  # 3. sanitizeContextRef preserves single-segment digest-pinned image refs.
+  let digestRef = "docker-image://alpine@sha256:" & "a".repeat(64)
+  assertEq(sanitizeContextRef(digestRef), digestRef)
+  assertEq(
+    sanitizeContextRef("container-image://user:pass@alpine@sha256:" & "a".repeat(64)),
+    "container-image://alpine@sha256:" & "a".repeat(64),
+  )
+
+  # 4. --remote=false / -r=false keep canLocalPushScan = true.
+  let remoteFalse = classifyPodmanPolicySubcommand(@[
+    "--remote=false", "push", "local/app:1", "ghcr.io/allowed/app:1",
+  ])
+  doAssert remoteFalse.route.isSome() and remoteFalse.route.get().kind == prPush
+  doAssert remoteFalse.canLocalPushScan
+  let shortRemoteFalse = classifyPodmanPolicySubcommand(@[
+    "-r=false", "push", "local/app:1", "ghcr.io/allowed/app:1",
+  ])
+  doAssert shortRemoteFalse.route.isSome() and shortRemoteFalse.canLocalPushScan
+  let remoteTrue = classifyPodmanPolicySubcommand(@[
+    "--remote=true", "push", "local/app:1", "ghcr.io/allowed/app:1",
+  ])
+  doAssert remoteTrue.route.isSome() and not remoteTrue.canLocalPushScan
+
 testCmdlinePolicyFieldsAndRedaction()
 testItem1RefusedMetadataAndOnError()
 testSharedSubjectExtractionAndStageReachability()

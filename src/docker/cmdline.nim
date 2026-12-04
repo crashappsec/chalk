@@ -71,7 +71,8 @@ proc extractBuildArgs(ctx: DockerInvocation) =
     for item in items:
       let ix = item.find('=')
       if ix == -1:
-        ctx.foundBuildArgs[item] = ""
+        if existsEnv(item):
+          ctx.foundBuildArgs[item] = getEnv(item)
       else:
         if len(item) == ix + 1:
           ctx.foundBuildArgs[item[0 ..< ix]] = ""
