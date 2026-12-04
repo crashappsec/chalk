@@ -451,8 +451,85 @@ proc testReviewRegressionFixes() =
   assertEq(platSubj.subjects[0].image.repo, "alpine")
   assertEq(platSubj.subjects[0].image.tag, "arm64")
 
+proc testRound2ConsensusFixes() =
+  # R2 #1: Policy-resolved digests persist onto BOTH root and non-root stages in marks
+  #        even without bbRegistryDigest (e.g. default bppMissing / bbConfigId builds).
+  var multiSpec = classifyPodmanArgs(@["build", "."]).spec
+  multiSpec.containerfileText =
+    "FROM golang:1.22 AS builder\n" &
+    "RUN echo ok > /app\n" &
+    "FROM alpine:3.20\n" &
+    "COPY --from=builder /app /app\n"
+  multiSpec.resolvedContainerfile = "/tmp/Containerfile"
+  let builderDigest = "c".repeat(64)
+  let rootDigest    = "d".repeat(64)
+  multiSpec.pinnedBaseDigests = {
+    "builder": builderDigest,
+    "":        rootDigest,
+  }.newTable()
+  let multiDict = ChalkDict()
+  let prevSub = subscribedKeys
+  defer: subscribedKeys = prevSub
+  subscribedKeys["DOCKER_BASE_IMAGES"] = true
+  subscribedKeys["DOCKER_COPY_IMAGES"] = true
+  populatePodmanMarkPolicyMetadata(multiSpec, nil, multiDict)
+  let multiBases = unpack[ChalkDict](multiDict["DOCKER_BASE_IMAGES"])
+  assertEq(unpack[TableRef[string, string]](multiBases["builder"])["digest"], builderDigest)
+  assertEq(unpack[TableRef[string, string]](multiBases[""])["digest"], rootDigest)
+  let roundTripMark = ChalkObj(extract: unpack[ChalkDict](parseJson(pack(multiDict).boxToJson()).nimJsonToBox()))
+  let rtPush = pushInput(roundTripMark, "local/app:1")
+  assertEq(rtPush.errors.len, 0)
+  assertEq(rtPush.subjects.len, 2)
+  doAssert builderDigest in rtPush.subjects[0].digests
+  doAssert rootDigest in rtPush.subjects[1].digests
+
+  # R2 #2: Unlisted value flags before -h, -h=false, -v=false, persistent flags
+  #        between parent/child subcommands, and omitted global flags fail closed.
+  for bypassArgs in [
+    @["build", "--unsetenv", "-h", "."],
+    @["build", "--logfile", "-h", "."],
+    @["build", "--cdi-spec-dir", "-h", "."],
+    @["push", "--sign-by-sigstore-param-file", "-h", "local/app:1", "evil.io/app:1"],
+    @["-h=false", "build", "."],
+    @["-v=false", "push", "img"],
+    @["image", "--noout", "build", "."],
+    @["image", "--log-level=error", "push", "local/app:1", "evil.io/app:1"],
+    @["buildx", "--help=false", "build", "."],
+    @["--tls-details", "/tmp/t", "build", "."],
+    @["--trace", "build", "."],
+  ]:
+    let r = classifyPodmanArgs(bypassArgs)
+    doAssert r.kind == prPassThrough and r.skip.isSome(), $bypassArgs
+  # Genuine help forms remain quiet passthrough.
+  doAssert classifyPodmanArgs(@["build", "--no-cache", "-h"]).skip.isNone()
+  doAssert classifyPodmanArgs(@["image", "--help", "build"]).skip.isNone()
+  # Subcommand unwrapping handles build --help=false and image --noout build.
+  let subHelpFalse = classifyPodmanPolicySubcommand(@["build", "--help=false", "."])
+  doAssert subHelpFalse.route.isSome() and subHelpFalse.route.get().kind == prInstrument
+  let subImgNoout = classifyPodmanPolicySubcommand(@["image", "--noout", "build", "-q", "."])
+  doAssert subImgNoout.route.isSome() and subImgNoout.route.get().kind == prInstrument
+  doAssert subImgNoout.route.get().spec.quietOutput
+  let subImgPush = classifyPodmanPolicySubcommand(@["image", "--log-level=error", "push", "local/app:1", "evil.io/app:1"])
+  doAssert subImgPush.route.isSome() and subImgPush.route.get().kind == prPush
+  doAssert subImgPush.canLocalPushScan
+
+  # R2 #4: Positional remote build-context URLs redact credentials and query tokens.
+  let remoteUrl = "https://user:s3cret@git.example/repo.git?token=canary"
+  let remoteRoute = classifyPodmanArgs(@["build", remoteUrl])
+  doAssert remoteRoute.kind == prPassThrough and remoteRoute.skip.isSome()
+  let remoteReport = remoteRoute.reportArgs.join(" ")
+  doAssert "s3cret" notin remoteReport, remoteReport
+  doAssert "canary" notin remoteReport, remoteReport
+  doAssert "https://git.example/repo.git" in remoteReport, remoteReport
+  var trackedRaw = false
+  for arg in remoteRoute.confidentialArgs:
+    if arg.value == remoteUrl:
+      trackedRaw = true
+  doAssert trackedRaw
+
 testCmdlinePolicyFieldsAndRedaction()
 testItem1RefusedMetadataAndOnError()
 testSharedSubjectExtractionAndStageReachability()
 testItem2MarkMetadataAndPushParity()
 testReviewRegressionFixes()
+testRound2ConsensusFixes()

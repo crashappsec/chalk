@@ -7,6 +7,7 @@
 
 ## Build and push policy evaluation and mark metadata helpers for Podman.
 import std/[
+  json,
   options,
   os,
   strutils,
@@ -26,14 +27,16 @@ import ".."/[
 import "../docker"/[
   dockerfile,
   ids,
-  image as docker_image,
+  manifest,
   policy as docker_policy,
   policy_subjects,
+  registry,
 ]
 import "./binding"
 import "./chalk_platform"
 import "./notice"
 import "./report"
+import "./run"
 import "./scan"
 import "./types" as podman_types
 
@@ -191,24 +194,85 @@ proc policyNeedsBaseDigest(): bool =
     selectPolicy(PolicyConfig())
   return false
 
-proc pinPodmanBuildSectionBaseImages(ctx: DockerInvocation) =
+proc inspectLocalPodmanRepoDigests(exe: string, image: DockerImage): tuple[
+    present: bool,
+    digests: seq[DockerImage],
+  ] =
+  if exe == "":
+    return (false, @[])
+  let inspected = runCaptured(exe, @["image", "inspect", image.asRepoRef(), "--format", "json"])
+  if inspected.child.kind != podman_types.ceExited or inspected.child.exitCode != 0:
+    return (false, @[])
+  try:
+    let arr = parseJson(inspected.stdout)
+    if arr.kind != JArray or arr.len == 0 or arr[0].kind != JObject:
+      return (false, @[])
+    let repoDigestsNode = arr[0]{"RepoDigests"}
+    var rawDigests: seq[string]
+    if repoDigestsNode != nil and repoDigestsNode.kind == JArray:
+      for entry in repoDigestsNode:
+        if entry.kind == JString:
+          rawDigests.add(entry.getStr())
+    return (true, parseImages(rawDigests, defaultTag = image.tag))
+  except CatchableError:
+    return (false, @[])
+
+proc selectLocalDigest(image: DockerImage, localDigests: seq[DockerImage]): string =
+  var sameRepo, sameRegistry, other: seq[DockerImage]
+  for remote in localDigests:
+    if remote.digest == "":
+      continue
+    if remote.repo == image.repo:
+      sameRepo.add(remote)
+    elif remote.registry == image.registry:
+      sameRegistry.add(remote)
+    else:
+      other.add(remote)
+  for remote in sameRepo & sameRegistry & other:
+    return remote.digest
+  return ""
+
+proc pinPodmanBuildSectionBaseImages(ctx: DockerInvocation,
+                                     spec: var podman_types.PodmanBuildSpec,
+                                     exe = "") =
   if len(ctx.platforms) == 0:
     return
-  for s in ctx.dfSections:
-    let base = ctx.getBaseDockerSection(s)
-    if s != base:
-      continue
-    if s.image.isPinned():
-      continue
-    if ctx.stageContext(s).isSome():
-      continue
-    try:
-      let
-        platforms = s.platformsOrDefault(ctx.platforms)
-        manifest  = docker_image.fetchManifestForImage(s.image, platforms)
-      s.image = manifest.asImage().withTag(s.image.tag)
-    except CatchableError:
-      trace("podman policy: could not pin " & $s.image & " due to: " & getCurrentExceptionMsg())
+  if spec.pinnedBaseDigests == nil:
+    spec.pinnedBaseDigests = newTable[string, string]()
+  withRegistryAccess(newAuthFileRegistryAccess(spec.authfile)):
+    for idx, s in ctx.dfSections:
+      let base = ctx.getBaseDockerSection(s)
+      if s != base:
+        continue
+      if s.image.repo == "scratch":
+        continue
+      if ctx.stageContext(s).isSome():
+        continue
+      if s.image.isPinned():
+        continue
+      var resolvedDigest = ""
+      var skipRemoteFallback = false
+      if exe != "" and spec.pullPolicy in {podman_types.bppNever, podman_types.bppMissing}:
+        let local = inspectLocalPodmanRepoDigests(exe, s.image)
+        if local.present:
+          resolvedDigest = selectLocalDigest(s.image, local.digests)
+          # With --pull=missing or --pull=never, Podman builds from its local
+          # cached image when present; do not substitute a different remote tag.
+          skipRemoteFallback = true
+        elif spec.pullPolicy == podman_types.bppNever:
+          skipRemoteFallback = true
+      if resolvedDigest == "" and not skipRemoteFallback:
+        try:
+          let
+            platforms = s.platformsOrDefault(ctx.platforms)
+            fetched   = fetchListOrImageManifest(s.image, platforms)
+          resolvedDigest = fetched.asImage().digest
+        except CatchableError:
+          trace("podman policy: could not pin " & $s.image & " due to: " &
+                getCurrentExceptionMsg())
+      if resolvedDigest != "":
+        s.image.digest = resolvedDigest
+        spec.pinnedBaseDigests[stageDictKey(ctx.dfSections, idx)] = resolvedDigest
 
 proc addPodmanSbomScannerRef*(input: var PolicyInput,
                               spec: podman_types.PodmanBuildSpec) =
@@ -245,6 +309,13 @@ proc populatePodmanMarkPolicyMetadata*(spec: podman_types.PodmanBuildSpec,
     spec.resolvedContainerfile,
     target,
   )
+  if spec.pinnedBaseDigests != nil and len(spec.pinnedBaseDigests) > 0:
+    for idx, s in ctx.dfSections:
+      if s.image.digest == "":
+        let key = stageDictKey(ctx.dfSections, idx)
+        let d = spec.pinnedBaseDigests.getOrDefault(key, "")
+        if d != "":
+          s.image.digest = d
   let targetSection = ctx.getTargetDockerSection()
   if targetSection != nil:
     let baseSection = ctx.getBaseDockerSection(targetSection)
@@ -290,8 +361,9 @@ proc addPodmanPolicyContexts*(input: var PolicyInput,
       elif dir notin input.contextDirs:
         input.contextDirs.add(dir)
 
-proc evaluatePodmanBuildPolicies*(spec: podman_types.PodmanBuildSpec,
-                                  target: Option[ChalkPlatform] = none(ChalkPlatform)) =
+proc evaluatePodmanBuildPolicies*(spec: var podman_types.PodmanBuildSpec,
+                                  target: Option[ChalkPlatform] = none(ChalkPlatform),
+                                  exe = "") =
   if not podmanPolicyEnabled():
     return
   let allStages = not spec.skipUnusedStages.get(true)
@@ -312,26 +384,30 @@ proc evaluatePodmanBuildPolicies*(spec: podman_types.PodmanBuildSpec,
 
   let build = podmanBuildInfo(spec, target, resolvedDfPath)
   let needsBaseDigest = policyNeedsBaseDigest()
+  var capturedSpec = spec
   let collect = proc(): PolicyInput =
     if resolveErr != "":
       raise newException(ValueError, resolveErr)
-    let ctx = newPodmanPolicyInvocation(spec, resolvedDfText, resolvedDfPath, target)
+    let ctx = newPodmanPolicyInvocation(capturedSpec, resolvedDfText, resolvedDfPath, target)
     if needsBaseDigest:
-      ctx.pinPodmanBuildSectionBaseImages()
+      ctx.pinPodmanBuildSectionBaseImages(capturedSpec, exe)
     result = ctx.buildSubjects(allStages = allStages)
     result.addPullRefs(ctx)
-    result.addPodmanSbomScannerRef(spec)
+    result.addPodmanSbomScannerRef(capturedSpec)
     result.addCommandInput("build", ctx.buildPushTargets())
     result.preferContainerignore = true
     result.host = hostInfo.copy()
 
   let collectContext = proc(input: var PolicyInput) =
-    input.addPodmanPolicyContexts(spec, resolvedContextDir)
+    input.addPodmanPolicyContexts(capturedSpec, resolvedContextDir)
     input.dockerfilePath = resolvedDfPath
     input.preferContainerignore = true
     input.repoPath = repoPathResolver()
 
-  evaluatePolicies(build, collect, podmanBuildRepoResolver(spec.contextArg), collectContext)
+  try:
+    evaluatePolicies(build, collect, podmanBuildRepoResolver(spec.contextArg), collectContext)
+  finally:
+    spec.pinnedBaseDigests = capturedSpec.pinnedBaseDigests
 
 proc normalizePodmanPushTargets*(route: podman_types.PodmanRoute): seq[string] =
   let rawTarget = route.destination.get(route.image)

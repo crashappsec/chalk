@@ -1103,6 +1103,133 @@ def run_all() -> None:
         assert res_native_cache["returncode"] == 1, res_native_cache
         assert len(build_calls(res_native_cache)) == 0, res_native_cache["calls"]
 
+        # 13. Round-2 consensus regressions:
+        # 13a. Digest-based golden_images resolves from Podman's local RepoDigests
+        #      without touching Docker, honoring --pull=missing / --pull=never.
+        digest_allow_cfg = (
+            "policy {\n"
+            '  mode: "enforce"\n'
+            '  on_error: "block"\n'
+            "  golden_images {\n"
+            "    enabled: true\n"
+            f'    allowed: [("digest", "sha256:{"b" * 64}")]\n'
+            "  }\n"
+            "}\n"
+        )
+        res_digest_ok = invoke(
+            root,
+            fake_dir,
+            "r2_digest_local_podman_pass",
+            ["build", "--pull=missing", "__CTX__"],
+            digest_allow_cfg,
+            containerfile='FROM alpine:3.20\nCMD ["/bin/true"]\n',
+        )
+        assert res_digest_ok["returncode"] == 0, res_digest_ok
+        assert policy_results(res_digest_ok)[0]["result"] == "pass", res_digest_ok
+
+        digest_wrong_cfg = (
+            "policy {\n"
+            '  mode: "enforce"\n'
+            '  on_error: "block"\n'
+            "  golden_images {\n"
+            "    enabled: true\n"
+            f'    allowed: [("digest", "sha256:{"f" * 64}")]\n'
+            "  }\n"
+            "}\n"
+        )
+        res_digest_deny = invoke(
+            root,
+            fake_dir,
+            "r2_digest_local_podman_deny",
+            ["build", "--pull=never", "__CTX__"],
+            digest_wrong_cfg,
+            containerfile='FROM alpine:3.20\nCMD ["/bin/true"]\n',
+        )
+        assert res_digest_deny["returncode"] == 1, res_digest_deny
+        assert len(build_calls(res_digest_deny)) == 0, res_digest_deny["calls"]
+
+        # 13b. Unlisted value flag before -h, -h=false, image --noout build, and
+        #      build --help=false evaluate real Containerfile (even under on_error=allow).
+        res_unsetenv_h = invoke(
+            root,
+            fake_dir,
+            "r2_bypass_unsetenv_dash_h",
+            ["build", "--unsetenv", "-h", "__CTX__"],
+            golden_policy(mode="enforce", on_error="block"),
+            containerfile='FROM evil-registry.io/malware:1\nCMD ["/bin/true"]\n',
+        )
+        assert res_unsetenv_h["returncode"] == 1, res_unsetenv_h
+        assert len(build_calls(res_unsetenv_h)) == 0, res_unsetenv_h["calls"]
+
+        for name, argv in [
+            ("r2_help_false_real_eval", ["build", "--help=false", "__CTX__"]),
+            ("r2_short_h_false_real_eval", ["-h=false", "build", "__CTX__"]),
+            ("r2_image_noout_real_eval", ["image", "--noout", "build", "__CTX__"]),
+        ]:
+            res_deny = invoke(
+                root,
+                fake_dir,
+                name,
+                argv,
+                golden_policy(mode="enforce", on_error="allow"),
+                containerfile='FROM evil-registry.io/malware:1\nCMD ["/bin/true"]\n',
+            )
+            assert res_deny["returncode"] == 1, (name, res_deny)
+            assert len(build_calls(res_deny)) == 0, (name, res_deny["calls"])
+
+        res_help_false_ok = invoke(
+            root,
+            fake_dir,
+            "r2_help_false_allowed_pass",
+            ["build", "--help=false", "__CTX__"],
+            golden_policy(mode="enforce", on_error="block"),
+            containerfile='FROM alpine:3.20\nCMD ["/bin/true"]\n',
+        )
+        assert res_help_false_ok["returncode"] == 0, res_help_false_ok
+        assert (
+            policy_results(res_help_false_ok)[0]["result"] == "pass"
+        ), res_help_false_ok
+
+        # 13c. Alias build with -q redirects stdout policy sink away from stdout.
+        stdout_policy_cfg = golden_policy(
+            mode="enforce",
+            on_error="block",
+            extra=(
+                "sink_config test_stdout_policy {\n"
+                '  sink: "stdout"\n'
+                "}\n"
+                'subscribe("policy", "test_stdout_policy")\n'
+            ),
+        )
+        res_alias_quiet = invoke(
+            root,
+            fake_dir,
+            "r2_alias_quiet_stdout_clean",
+            ["image", "build", "-q", "__CTX__"],
+            stdout_policy_cfg,
+            containerfile='FROM alpine:3.20\nCMD ["/bin/true"]\n',
+        )
+        assert res_alias_quiet["returncode"] == 0, res_alias_quiet
+        assert res_alias_quiet["stdout"].strip() == "", res_alias_quiet["stdout"]
+
+        # 13d. Positional remote build-context URL credentials are redacted in reports.
+        res_pos_url = invoke(
+            root,
+            fake_dir,
+            "r2_positional_url_redacted",
+            ["build", "https://user:s3cret@git.example/repo.git?token=canary"],
+            golden_policy(mode="enforce", on_error="block"),
+        )
+        assert res_pos_url["returncode"] == 1, res_pos_url
+        for blob in [
+            res_pos_url["stderr"],
+            res_pos_url["summary"],
+            json.dumps(res_pos_url["policy_reports"]),
+            json.dumps(res_pos_url["cmd_reports"]),
+        ]:
+            assert "s3cret" not in blob, blob
+            assert "canary" not in blob, blob
+
     print("ALL PODMAN POLICY INTEGRATION TESTS PASSED")
 
 

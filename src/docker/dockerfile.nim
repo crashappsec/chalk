@@ -1404,7 +1404,7 @@ proc formatBaseImage(ctx: DockerInvocation, section: DockerFileSection, built: b
     if metadata != "":
       result["metadata_id"]   = metadata
 
-proc stageDictKey(sections: seq[DockerFileSection], idx: int): string =
+proc stageDictKey*(sections: seq[DockerFileSection], idx: int): string =
   let alias = sections[idx].alias
   if alias != "":
     return alias

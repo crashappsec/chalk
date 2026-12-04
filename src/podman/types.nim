@@ -135,6 +135,7 @@ type
     sbom*:                  PodmanSbomNativeOutputs
     authfile*:              string
     labelInstructions*:     seq[string]
+    pinnedBaseDigests*:     TableRef[string, string]
 
   PodmanRoute* = object
     originalArgs*:     seq[string]

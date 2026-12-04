@@ -258,7 +258,7 @@ proc maybeNotifyCuriosityIgnored(recordInReport: bool, notified: var bool) =
     info("podman: " & PodmanCuriosityNoticeText)
 
 proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
-  let route = classifyPodmanArgs(args)
+  var route = classifyPodmanArgs(args)
   if exe == "":
     var operation = none(PodmanOperation)
     case route.kind
@@ -296,9 +296,12 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
   # passthrough exit (FROM scratch, podman.wrap_entrypoint = false,
   # virtual_chalk, cross-platform builds, unrecognized build/push flags,
   # command aliases, and supported leading global flags).
-  var collectionInitialized = false
+  var
+    collectionInitialized = false
+    policyQuiet           = (if route.kind == prInstrument: route.spec.quietOutput else: false)
+    policyConfidential    = route.confidentialArgs
   if podmanPolicyEnabled():
-    proc evaluateParsedBuildPolicy(spec: podman_types.PodmanBuildSpec,
+    proc evaluateParsedBuildPolicy(spec: var podman_types.PodmanBuildSpec,
                                    reportArgs: seq[string],
                                    confidentialArgs: seq[podman_types.PodmanConfidentialArg]) =
       setFullCommandName("build")
@@ -323,7 +326,7 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
                               spec.quietOutput, e.msg)
       if not policyEvaluated:
         try:
-          evaluatePodmanBuildPolicies(spec, spec.requestedPlatform)
+          evaluatePodmanBuildPolicies(spec, spec.requestedPlatform, exe)
         except PolicyViolation as e:
           podmanPolicyBlocked(reportArgs, confidentialArgs,
                               spec.quietOutput, e.msg)
@@ -346,12 +349,15 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
       if skip.operation in {poBuild, poPush}:
         let sub = classifyPodmanPolicySubcommand(route.originalArgs)
         if sub.route.isSome() and sub.route.get().kind == prInstrument:
-          let inner = sub.route.get()
+          var inner = sub.route.get()
           let mergedConf = route.confidentialArgs & inner.confidentialArgs
+          policyConfidential = mergedConf
+          policyQuiet = inner.spec.quietOutput
           evaluateParsedBuildPolicy(inner.spec, route.reportArgs, mergedConf)
         elif sub.route.isSome() and sub.route.get().kind == prPush:
           let inner = sub.route.get()
           let mergedConf = route.confidentialArgs & inner.confidentialArgs
+          policyConfidential = mergedConf
           setFullCommandName("push")
           setArgs(route.reportArgs)
           var pushChalk: ChalkObj = nil
@@ -390,11 +396,10 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
   let isBuild = route.kind == prInstrument or
                 (route.kind == prPassThrough and route.skip.isSome() and
                  route.skip.get().operation == poBuild)
-  let routeQuiet = if route.kind == prInstrument: route.spec.quietOutput else: false
   if isBuild and virtualChalkEnabled():
     emitPodmanVirtualBuildNotice()
     passThroughReplacingSelf(route.originalArgs, route.reportArgs,
-                             route.confidentialArgs, routeQuiet)
+                             policyConfidential, policyQuiet)
 
   if route.kind == prInstrument and not podmanWrapEntrypointEnabled():
     passThroughReplacingSelf(route.spec.originalArgs, route.spec.reportArgs,
@@ -407,7 +412,7 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
     if route.skip.isSome():
       emitPodmanSkip(route.skip.get())
     passThroughReplacingSelf(route.originalArgs, route.reportArgs,
-                             route.confidentialArgs)
+                             policyConfidential, policyQuiet)
 
   case route.kind
   of prPull:
