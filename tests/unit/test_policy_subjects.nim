@@ -71,6 +71,8 @@ proc testOnlyBuiltStagesAreChecked() =
   doAssert unused.buildSubjects(allStages = true).repos() == @["from:busybox", "from:alpine"]
   unused.foundTarget = "debug"
   doAssert unused.buildSubjects().repos() == @["from:busybox"]
+  # even with allStages, stages after --target are never built
+  doAssert unused.buildSubjects(allStages = true).repos() == @["from:busybox"]
   # stages reached through COPY --from, by name or index, and RUN --mount=from
   for line in ["COPY --from=tools /a /a", "COPY --from=0 /a /a",
                "RUN --mount=type=bind,from=tools,target=/t true",

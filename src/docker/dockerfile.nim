@@ -1349,14 +1349,21 @@ proc stageDependencies(ctx: DockerInvocation, section: DockerFileSection): seq[D
 
 proc builtDockerSections*(ctx: DockerInvocation, allStages = false): seq[DockerFileSection] =
   ## Stages BuildKit builds for the target, in Dockerfile order: those reachable
-  ## through FROM, COPY --from and RUN --mount=from. The legacy builder
-  ## (allStages) builds every stage.
+  ## through FROM, COPY --from and RUN --mount=from. When `allStages` is true
+  ## (legacy Docker builder or Buildah `--skip-unused-stages=false`), every
+  ## stage up to and including the selected target is built.
   ## https://docs.docker.com/build/building/multi-stage/#differences-between-legacy-builder-and-buildkit
+  if len(ctx.dfSections) == 0:
+    return @[]
+  let target = ctx.getTargetDockerSection()
   if allStages:
+    let targetIdx = ctx.dfSections.find(target)
+    if targetIdx >= 0:
+      return ctx.dfSections[0 .. targetIdx]
     return ctx.dfSections
   var
     seen:    seq[DockerFileSection]
-    pending = @[ctx.getTargetDockerSection()]
+    pending = @[target]
   while len(pending) > 0:
     let s = pending.pop()
     if s in seen:

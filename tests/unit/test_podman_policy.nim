@@ -1,4 +1,4 @@
-import std/[options, os, strutils, tables]
+import std/[options, os, strutils, tables, tempfiles]
 import ../../src/chalkjson
 import ../../src/types
 import ../../src/docker/[dockerfile, ids, policy_subjects]
@@ -573,9 +573,163 @@ proc testRound2ConsensusFixes() =
   ])
   doAssert remoteTrue.route.isSome() and not remoteTrue.canLocalPushScan
 
+proc testBuildahParityFixes() =
+  # 1. --target truncates stages even with --skip-unused-stages=false for both
+  #    buildSubjects(allStages = true) and formatBaseImages(allStages = true).
+  let targetRoute = classifyPodmanArgs(@[
+    "build", "--target", "release", "--skip-unused-stages=false", ".",
+  ])
+  doAssert targetRoute.kind == prInstrument
+  let targetCtx = newPodmanPolicyInvocation(
+    targetRoute.spec,
+    "FROM busybox:1.36 AS helper\n" &
+    "FROM alpine:3.20 AS release\n" &
+    "FROM evil.io/debug:latest AS debug\n",
+  )
+  let targetSubj = targetCtx.buildSubjects(allStages = true)
+  assertEq(targetSubj.repos(), @["from:busybox", "from:alpine"])
+  let targetBases = targetCtx.formatBaseImages(allStages = true)
+  assertEq(unpack[TableRef[string, string]](targetBases["helper"])["built"], "true")
+  assertEq(unpack[TableRef[string, string]](targetBases["release"])["built"], "true")
+  assertEq(unpack[TableRef[string, string]](targetBases["debug"])["built"], "false")
+
+  # 2. Podman pull-ref collection excludes BuildKit # syntax= / BUILDKIT_SYNTAX
+  #    frontends while preserving --cache-from and --sbom-scanner-image.
+  let syntaxRoute = classifyPodmanArgs(@[
+    "build",
+    "--build-arg", "BUILDKIT_SYNTAX=docker.io/docker/dockerfile:1",
+    "--cache-from", "internal.example/cache:1",
+    "--sbom-scanner-image", "internal.example/syft:1",
+    ".",
+  ])
+  doAssert syntaxRoute.kind == prInstrument
+  let syntaxCtx = newPodmanPolicyInvocation(
+    syntaxRoute.spec,
+    "# syntax=docker/dockerfile:1\nFROM internal.example/app:1\n",
+  )
+  var podmanPulls = syntaxCtx.buildSubjects()
+  podmanPulls.addPullRefs(syntaxCtx, includeSyntax = false)
+  podmanPulls.addPodmanSbomScannerRef(syntaxRoute.spec)
+  assertEq(podmanPulls.pullRepos(), @[
+    "cache_from:internal.example/cache",
+    "sbom_scanner:internal.example/syft",
+  ])
+  var dockerPulls = syntaxCtx.buildSubjects()
+  dockerPulls.addPullRefs(syntaxCtx)
+  assertEq(dockerPulls.pullRepos(), @[
+    "syntax:docker.io/docker/dockerfile",
+    "syntax:docker/dockerfile",
+    "cache_from:internal.example/cache",
+  ])
+
+  # 3. --layers=false (and BUILDAH_LAYERS=false) suppresses --cache-from/--cache-to;
+  #    --layers=true / bare --layers / default enables them; last flag wins.
+  let prevBuildahLayers = getEnv("BUILDAH_LAYERS")
+  defer:
+    if prevBuildahLayers == "": delEnv("BUILDAH_LAYERS")
+    else: putEnv("BUILDAH_LAYERS", prevBuildahLayers)
+  delEnv("BUILDAH_LAYERS")
+
+  let cacheOff = classifyPodmanArgs(@[
+    "build", "--layers=false",
+    "--cache-from", "evil.io/cache-in:1",
+    "--cache-to", "evil.io/cache-out:1",
+    ".",
+  ])
+  doAssert cacheOff.kind == prInstrument
+  doAssert cacheOff.spec.layers == some(false)
+  doAssert not cacheOff.spec.effectivePodmanLayers()
+  let cacheOffCtx = newPodmanPolicyInvocation(cacheOff.spec, "FROM alpine:3.20\n")
+  var cacheOffInput = cacheOffCtx.buildSubjects()
+  cacheOffInput.addPullRefs(cacheOffCtx, includeSyntax = false)
+  assertEq(cacheOffInput.pullRepos(), newSeq[string]())
+  assertEq(cacheOffCtx.buildPushTargets(), newSeq[string]())
+
+  let cacheOn = classifyPodmanArgs(@[
+    "build", "--layers=false", "--layers=true",
+    "--cache-from", "evil.io/cache-in:1",
+    "--cache-to", "evil.io/cache-out:1",
+    ".",
+  ])
+  doAssert cacheOn.kind == prInstrument
+  doAssert cacheOn.spec.layers == some(true)
+  doAssert cacheOn.spec.effectivePodmanLayers()
+  let cacheOnCtx = newPodmanPolicyInvocation(cacheOn.spec, "FROM alpine:3.20\n")
+  var cacheOnInput = cacheOnCtx.buildSubjects()
+  cacheOnInput.addPullRefs(cacheOnCtx, includeSyntax = false)
+  assertEq(cacheOnInput.pullRepos(), @["cache_from:evil.io/cache-in"])
+  assertEq(cacheOnCtx.buildPushTargets(), @["evil.io/cache-out:1"])
+
+  putEnv("BUILDAH_LAYERS", "false")
+  let envOff = classifyPodmanArgs(@[
+    "build", "--cache-from", "evil.io/cache-in:1", "--cache-to", "evil.io/cache-out:1", ".",
+  ])
+  doAssert not envOff.spec.effectivePodmanLayers()
+  let envOffCtx = newPodmanPolicyInvocation(envOff.spec, "FROM alpine:3.20\n")
+  assertEq(envOffCtx.foundCacheFrom, newSeq[string]())
+  assertEq(envOffCtx.foundCacheTo, newSeq[string]())
+  let cliOverrideOn = classifyPodmanArgs(@[
+    "build", "--layers", "--cache-from", "evil.io/cache-in:1", ".",
+  ])
+  doAssert cliOverrideOn.spec.effectivePodmanLayers()
+  delEnv("BUILDAH_LAYERS")
+
+  # 4. Podman default authfile resolution order:
+  #    --authfile > REGISTRY_AUTH_FILE > $XDG_RUNTIME_DIR/containers/auth.json >
+  #    ${XDG_CONFIG_HOME:-$HOME/.config}/containers/auth.json (never ~/.docker/config.json).
+  let
+    prevRegAuth  = getEnv("REGISTRY_AUTH_FILE")
+    prevRuntime  = getEnv("XDG_RUNTIME_DIR")
+    prevCfgHome  = getEnv("XDG_CONFIG_HOME")
+    prevHome     = getEnv("HOME")
+    tmpDir       = createTempDir("chalk-podman-auth-", "")
+  defer:
+    if prevRegAuth == "": delEnv("REGISTRY_AUTH_FILE") else: putEnv("REGISTRY_AUTH_FILE", prevRegAuth)
+    if prevRuntime == "": delEnv("XDG_RUNTIME_DIR") else: putEnv("XDG_RUNTIME_DIR", prevRuntime)
+    if prevCfgHome == "": delEnv("XDG_CONFIG_HOME") else: putEnv("XDG_CONFIG_HOME", prevCfgHome)
+    if prevHome == "": delEnv("HOME") else: putEnv("HOME", prevHome)
+    removeDir(tmpDir)
+
+  let
+    explicitAuth = tmpDir / "explicit.json"
+    envAuth      = tmpDir / "env.json"
+    runtimeDir   = tmpDir / "run"
+    runtimeAuth  = runtimeDir / "containers" / "auth.json"
+    cfgHomeDir   = tmpDir / "cfg"
+    cfgHomeAuth  = cfgHomeDir / "containers" / "auth.json"
+    homeDir      = tmpDir / "home"
+    homeCfgAuth  = homeDir / ".config" / "containers" / "auth.json"
+    dockerAuth   = homeDir / ".docker" / "config.json"
+  createDir(runtimeDir / "containers")
+  createDir(cfgHomeDir / "containers")
+  createDir(homeDir / ".config" / "containers")
+  createDir(homeDir / ".docker")
+  writeFile(explicitAuth, """{"auths":{"reg.example":{"auth":"ZXhw"}}}""")
+  writeFile(envAuth, """{"auths":{"reg.example":{"auth":"ZW52"}}}""")
+  writeFile(runtimeAuth, """{"auths":{"reg.example":{"auth":"cnVu"}}}""")
+  writeFile(cfgHomeAuth, """{"auths":{"reg.example":{"auth":"Y2Zn"}}}""")
+  writeFile(homeCfgAuth, """{"auths":{"reg.example":{"auth":"aG9tZQ=="}}}""")
+  writeFile(dockerAuth, """{"auths":{"reg.example":{"auth":"ZG9ja2Vy"}}}""")
+
+  putEnv("REGISTRY_AUTH_FILE", envAuth)
+  putEnv("XDG_RUNTIME_DIR", runtimeDir)
+  putEnv("XDG_CONFIG_HOME", cfgHomeDir)
+  putEnv("HOME", homeDir)
+  assertEq(resolvePodmanAuthFile(explicitAuth), explicitAuth)
+  assertEq(resolvePodmanAuthFile(""), envAuth)
+  delEnv("REGISTRY_AUTH_FILE")
+  assertEq(resolvePodmanAuthFile(""), runtimeAuth)
+  removeFile(runtimeAuth)
+  assertEq(resolvePodmanAuthFile(""), cfgHomeAuth)
+  delEnv("XDG_CONFIG_HOME")
+  assertEq(resolvePodmanAuthFile(""), homeCfgAuth)
+  removeFile(homeCfgAuth)
+  assertEq(resolvePodmanAuthFile(""), "")
+
 testCmdlinePolicyFieldsAndRedaction()
 testItem1RefusedMetadataAndOnError()
 testSharedSubjectExtractionAndStageReachability()
 testItem2MarkMetadataAndPushParity()
 testReviewRegressionFixes()
 testRound2ConsensusFixes()
+testBuildahParityFixes()

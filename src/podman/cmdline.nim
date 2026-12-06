@@ -420,6 +420,7 @@ type
     bfrAuthfile,
     bfrCacheFrom,
     bfrCacheTo,
+    bfrLayers,
     bfrSkipUnusedStages,
     bfrSbomLast,
     bfrSbomScannerCommand
@@ -460,7 +461,7 @@ const buildFlags = [
   BuildFlagSpec(names: @["--annotation"],    arity: bfaValue,         role: bfrForward),
   BuildFlagSpec(names: @["--no-cache"],      arity: bfaBare,          role: bfrForward),
   BuildFlagSpec(names: @["-q", "--quiet"],   arity: bfaBare,          role: bfrQuiet),
-  BuildFlagSpec(names: @["--layers"],        arity: bfaBare,          role: bfrForward),
+  BuildFlagSpec(names: @["--layers"],        arity: bfaBare,          role: bfrLayers),
   BuildFlagSpec(names: @["--rm"],            arity: bfaBare,          role: bfrForward),
   BuildFlagSpec(names: @["--force-rm"],      arity: bfaBare,          role: bfrForward),
   BuildFlagSpec(names: @["--squash"],        arity: bfaBare,          role: bfrForward),
@@ -843,6 +844,7 @@ proc classifyPodmanArgs*(args: seq[string]): PodmanRoute =
     extraContexts  = newOrderedTable[string, string]()
     cacheFrom: seq[string]
     cacheTo: seq[string]
+    layers           = none(bool)
     skipUnusedStages = none(bool)
     confidentialArgs: seq[PodmanConfidentialArg]
     pullPolicy     = bppMissing
@@ -960,6 +962,9 @@ proc classifyPodmanArgs*(args: seq[string]): PodmanRoute =
       of bfrCacheTo:
         if value != "":
           cacheTo.add(value)
+      of bfrLayers:
+        layers = some(matched.kind == fmBare or
+                      value in ["true", "True", "TRUE"])
       of bfrSkipUnusedStages:
         skipUnusedStages = some(matched.kind == fmBare or
                                 value in ["true", "True", "TRUE"])
@@ -1027,6 +1032,7 @@ proc classifyPodmanArgs*(args: seq[string]): PodmanRoute =
       extraContexts:      extraContexts,
       cacheFrom:          cacheFrom,
       cacheTo:            cacheTo,
+      layers:             layers,
       skipUnusedStages:   skipUnusedStages,
       pullPolicy:         pullPolicy,
       fileValueIndex:     fileValueIndex,

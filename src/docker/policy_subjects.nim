@@ -183,16 +183,19 @@ proc syntaxRefs(ctx: DockerInvocation): seq[string] =
     if image != "" and image notin result:
       result.add(image)
 
-proc addPullRefs*(input: var PolicyInput, ctx: DockerInvocation) =
+proc addPullRefs*(input: var PolicyInput, ctx: DockerInvocation,
+                  includeSyntax = true) =
   ## Images a build pulls besides its build inputs: the BuildKit frontend and
   ## registry cache imports. Only the registries rule checks them, as they
-  ## are not part of the built image.
-  for image in ctx.syntaxRefs():
-    let parsed = parseImage(image, defaultTag = "")
-    var digests: seq[string]
-    digests.addDigest(parsed.digest)
-    input.pullRefs.add(PolicySubject(image: parsed, raw: image, digests: digests,
-                                     source: "syntax"))
+  ## are not part of the built image. Engines that do not load BuildKit
+  ## frontends (such as Buildah/Podman) pass `includeSyntax = false`.
+  if includeSyntax:
+    for image in ctx.syntaxRefs():
+      let parsed = parseImage(image, defaultTag = "")
+      var digests: seq[string]
+      digests.addDigest(parsed.digest)
+      input.pullRefs.add(PolicySubject(image: parsed, raw: image, digests: digests,
+                                       source: "syntax"))
   for value in ctx.foundCacheFrom:
     try:
       let cacheRef = registryCacheRef(value)

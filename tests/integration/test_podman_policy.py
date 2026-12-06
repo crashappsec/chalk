@@ -1280,6 +1280,141 @@ def run_all() -> None:
             "calls"
         ]
 
+        # 14. Buildah v1.45.2 parity fixes:
+        # 14a. --target release --skip-unused-stages=false stops at release and ignores
+        #      a trailing debug stage after release.
+        res_target_bound = invoke(
+            root,
+            fake_dir,
+            "r4_target_stops_before_trailing_debug",
+            ["build", "--target", "release", "--skip-unused-stages=false", "__CTX__"],
+            golden_policy(mode="enforce", on_error="block"),
+            containerfile=(
+                "FROM alpine:3.20 AS release\n"
+                'CMD ["/bin/true"]\n'
+                "FROM evil-registry.io/debug:latest AS debug\n"
+                'CMD ["/bin/true"]\n'
+            ),
+        )
+        assert res_target_bound["returncode"] == 0, res_target_bound
+        assert len(build_calls(res_target_bound)) == 1, res_target_bound["calls"]
+        assert policy_results(res_target_bound)[0]["result"] == "pass", res_target_bound
+
+        # 14b. # syntax=docker/dockerfile:1 does not trigger a Docker Hub pull-registry
+        #      failure on Podman when internal-only allowlists are enforced, while
+        #      --cache-from still enforces pull allowlists.
+        internal_reg_cfg = (
+            "policy {\n"
+            '  mode: "enforce"\n'
+            '  on_error: "block"\n'
+            "  registries {\n"
+            "    enabled: true\n"
+            '    pull_allowed: [("glob", "internal.example/*")]\n'
+            '    push_allowed: [("glob", "internal.example/*")]\n'
+            "  }\n"
+            "}\n"
+        )
+        res_syntax_ignored = invoke(
+            root,
+            fake_dir,
+            "r4_syntax_directive_ignored_on_podman",
+            ["build", "__CTX__"],
+            internal_reg_cfg,
+            containerfile=(
+                "# syntax=docker/dockerfile:1\n"
+                "FROM internal.example/app:1\n"
+                'CMD ["/bin/true"]\n'
+            ),
+        )
+        assert res_syntax_ignored["returncode"] == 0, res_syntax_ignored
+        assert len(build_calls(res_syntax_ignored)) == 1, res_syntax_ignored["calls"]
+
+        # 14c. Same --cache-from / --cache-to flags block with --layers=true and pass
+        #      with --layers=false (Podman ignores cache flags when layers are disabled).
+        res_cache_layers_on = invoke(
+            root,
+            fake_dir,
+            "r4_cache_layers_enabled_blocks",
+            [
+                "build",
+                "--layers=true",
+                "--cache-from",
+                "evil-registry.io/cache:in",
+                "--cache-to",
+                "evil-registry.io/cache:out",
+                "__CTX__",
+            ],
+            internal_reg_cfg,
+            containerfile='FROM internal.example/app:1\nCMD ["/bin/true"]\n',
+        )
+        assert res_cache_layers_on["returncode"] == 1, res_cache_layers_on
+        assert len(build_calls(res_cache_layers_on)) == 0, res_cache_layers_on["calls"]
+
+        res_cache_layers_off = invoke(
+            root,
+            fake_dir,
+            "r4_cache_layers_disabled_passes",
+            [
+                "build",
+                "--layers=false",
+                "--cache-from",
+                "evil-registry.io/cache:in",
+                "--cache-to",
+                "evil-registry.io/cache:out",
+                "__CTX__",
+            ],
+            internal_reg_cfg,
+            containerfile='FROM internal.example/app:1\nCMD ["/bin/true"]\n',
+        )
+        assert res_cache_layers_off["returncode"] == 0, res_cache_layers_off
+        assert len(build_calls(res_cache_layers_off)) == 1, res_cache_layers_off[
+            "calls"
+        ]
+
+        # 14d. Digest-only golden-image policy inspects ONLY reachable stages and never
+        #      invokes `podman image inspect` for an unused stage base.
+        digest_only_cfg = (
+            "policy {\n"
+            '  mode: "enforce"\n'
+            '  on_error: "block"\n'
+            "  golden_images {\n"
+            "    enabled: true\n"
+            f'    allowed: [("digest", "sha256:{"b" * 64}")]\n'
+            "  }\n"
+            "}\n"
+        )
+        res_unused_no_inspect = invoke(
+            root,
+            fake_dir,
+            "r4_unused_stage_not_inspected",
+            ["build", "--target", "release", "__CTX__"],
+            digest_only_cfg,
+            containerfile=(
+                "FROM unused-reg.example/unused:1 AS unused\n"
+                "RUN echo unused\n"
+                "FROM alpine:3.20 AS release\n"
+                'CMD ["/bin/true"]\n'
+                "FROM trailing-reg.example/debug:1 AS debug\n"
+                'CMD ["/bin/true"]\n'
+            ),
+        )
+        assert res_unused_no_inspect["returncode"] == 0, res_unused_no_inspect
+        assert len(build_calls(res_unused_no_inspect)) == 1, res_unused_no_inspect[
+            "calls"
+        ]
+        inspect_targets = [
+            c["argv"][2]
+            for c in res_unused_no_inspect["calls"]
+            if c["argv"][:2] == ["image", "inspect"] and len(c["argv"]) >= 3
+        ]
+        assert any("alpine" in t for t in inspect_targets), inspect_targets
+        assert not any(
+            "unused-reg.example" in t for t in inspect_targets
+        ), f"unexpected inspect of unused stage: {inspect_targets}"
+        assert not any(
+            "trailing-reg.example" in t for t in inspect_targets
+        ), f"unexpected inspect of trailing stage: {inspect_targets}"
+
     print("ALL PODMAN POLICY INTEGRATION TESTS PASSED")
 
 

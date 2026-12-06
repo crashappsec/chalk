@@ -120,6 +120,7 @@ type
     extraContexts*:         OrderedTableRef[string, string]
     cacheFrom*:             seq[string]
     cacheTo*:               seq[string]
+    layers*:                Option[bool]
     skipUnusedStages*:      Option[bool]
     pullPolicy*:            BasePullPolicy
     fileValueIndex*:        int

@@ -159,10 +159,51 @@ proc podmanTargetDockerPlatform(spec: podman_types.PodmanBuildSpec,
     return parseDockerPlatform($spec.requestedPlatform.get())
   return getSystemBuildPlatform()
 
+proc effectivePodmanLayers*(spec: podman_types.PodmanBuildSpec): bool =
+  ## Effective `--layers` setting for `podman build`. Podman enables layers by
+  ## default unless `BUILDAH_LAYERS` or `--layers=false` disables them; when
+  ## layers are disabled, Podman ignores `--cache-from` and `--cache-to`.
+  if spec.layers.isSome():
+    return spec.layers.get()
+  let envVal = getEnv("BUILDAH_LAYERS").strip().toLowerAscii()
+  if envVal in ["false", "0"]:
+    return false
+  if envVal in ["true", "1"]:
+    return true
+  return true
+
+proc resolvePodmanAuthFile*(authFile = ""): string =
+  ## Resolve Podman's registry auth file following Podman's search precedence:
+  ## explicit `--authfile`, `REGISTRY_AUTH_FILE`, `$XDG_RUNTIME_DIR/containers/auth.json`,
+  ## then `${XDG_CONFIG_HOME:-$HOME/.config}/containers/auth.json`.
+  ## Does not fall back to Docker daemon or `~/.docker/config.json`.
+  if authFile != "":
+    return authFile
+  let envAuth = getEnv("REGISTRY_AUTH_FILE")
+  if envAuth != "":
+    return envAuth
+  let runtimeDir = getEnv("XDG_RUNTIME_DIR")
+  if runtimeDir != "":
+    let runtimeAuth = runtimeDir / "containers" / "auth.json"
+    if fileExists(runtimeAuth):
+      return runtimeAuth
+  let configHome = getEnv("XDG_CONFIG_HOME")
+  let configBase =
+    if configHome != "": configHome
+    else:
+      let home = getEnv("HOME")
+      if home != "": home / ".config" else: ""
+  if configBase != "":
+    let configAuth = configBase / "containers" / "auth.json"
+    if fileExists(configAuth):
+      return configAuth
+  return ""
+
 proc newPodmanPolicyInvocation*(spec: podman_types.PodmanBuildSpec,
                                 containerfileText: string,
                                 containerfilePath = "",
                                 target: Option[ChalkPlatform] = none(ChalkPlatform)): DockerInvocation =
+  let useLayers = spec.effectivePodmanLayers()
   newPolicyBuildInvocation(
     dockerfileText = containerfileText,
     dockerfilePath = containerfilePath,
@@ -170,8 +211,8 @@ proc newPodmanPolicyInvocation*(spec: podman_types.PodmanBuildSpec,
     target         = spec.target,
     buildArgs      = spec.buildArgs,
     extraContexts  = spec.extraContexts,
-    cacheFrom      = spec.cacheFrom,
-    cacheTo        = spec.cacheTo,
+    cacheFrom      = if useLayers: spec.cacheFrom else: @[],
+    cacheTo        = if useLayers: spec.cacheTo else: @[],
     tags           = spec.tags,
     targetPlatform = podmanTargetDockerPlatform(spec, target),
   )
@@ -234,13 +275,19 @@ proc selectLocalDigest(image: DockerImage, localDigests: seq[DockerImage]): stri
 
 proc pinPodmanBuildSectionBaseImages(ctx: DockerInvocation,
                                      spec: var podman_types.PodmanBuildSpec,
-                                     exe = "") =
+                                     exe = "",
+                                     allStages = false) =
   if len(ctx.platforms) == 0:
+    return
+  let builtSections = ctx.builtDockerSections(allStages)
+  if len(builtSections) == 0:
     return
   if spec.pinnedBaseDigests == nil:
     spec.pinnedBaseDigests = newTable[string, string]()
-  withRegistryAccess(newAuthFileRegistryAccess(spec.authfile)):
+  withRegistryAccess(newAuthFileRegistryAccess(resolvePodmanAuthFile(spec.authfile))):
     for idx, s in ctx.dfSections:
+      if s notin builtSections:
+        continue
       let base = ctx.getBaseDockerSection(s)
       if s != base:
         continue
@@ -399,13 +446,13 @@ proc evaluatePodmanBuildPolicies*(spec: var podman_types.PodmanBuildSpec,
       raise newException(ValueError, resolveErr)
     let ctx = newPodmanPolicyInvocation(capturedSpec, resolvedDfText, resolvedDfPath, target)
     if needsBaseDigest:
-      ctx.pinPodmanBuildSectionBaseImages(capturedSpec, exe)
+      ctx.pinPodmanBuildSectionBaseImages(capturedSpec, exe, allStages = allStages)
     result = ctx.buildSubjects(allStages = allStages)
     if initErr != "":
       # Keep evaluating image and registry subjects even when host collection
       # initialization failed, while still surfacing the error for on_error=block.
       result.errors.add(collectionError(initErr))
-    result.addPullRefs(ctx)
+    result.addPullRefs(ctx, includeSyntax = false)
     result.addPodmanSbomScannerRef(capturedSpec)
     result.addCommandInput("build", ctx.buildPushTargets())
     result.preferContainerignore = true
