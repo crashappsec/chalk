@@ -395,9 +395,17 @@ class ToolContainerRuntimeTests(unittest.TestCase):
             entrypoints,
             f"trufflehog did not run via spaced podman path: {calls}\n{combined}",
         )
-        self.assertIn("stub-pkg", combined)
+        self.assertIn("stub-pkg", sample.read_text(encoding="utf-8"))
         self.assertIn(
             f"find_syft: using container runtime for running syft: {stub_podman}",
+            combined,
+        )
+        self.assertIn(
+            f"find_semgrep: using container runtime for running semgrep: {stub_podman}",
+            combined,
+        )
+        self.assertIn(
+            f"find_trufflehog: using container runtime for running trufflehog: {stub_podman}",
             combined,
         )
 
