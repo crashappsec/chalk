@@ -65,7 +65,7 @@ func syft_docker(path) {
   }
   trace("find_syft: using container runtime for running syft: " + runtime_path)
   cmd := (
-    runtime_path + " run " +
+    shell_quote(runtime_path) + " run " +
     "--rm " +
     "--entrypoint=" + tool.syft.syft_entrypoint + " "
   )

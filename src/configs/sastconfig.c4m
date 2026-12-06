@@ -84,7 +84,7 @@ func semgrep_docker(path) {
     config_volume := "-v " + config + ":" + config + " "
   }
   return (
-    runtime_path + " run " +
+    shell_quote(runtime_path) + " run " +
     "--rm " +
     "--entrypoint=" + tool.semgrep.semgrep_entrypoint + " " +
     "-w " + dir + " " +

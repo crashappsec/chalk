@@ -320,6 +320,87 @@ class ToolContainerRuntimeTests(unittest.TestCase):
         self.assertNotIn("docker: no command found in PATH", combined)
         self.assertNotIn("Attempting to install syft", combined)
 
+    def test_podman_path_with_spaces_runs_all_three_tools(self):
+        podman_dir = self.root / "Podman Tools"
+        podman_dir.mkdir()
+        stub_podman = write_stub(podman_dir, "podman")
+        podman_calls = self.root / "podman_spaces_calls.jsonl"
+
+        self.load_config("""
+            run_sbom_tools = true
+            run_sast_tools = true
+            run_secret_scanner_tools = true
+            tool.syft.syft_prefer_docker = true
+            tool.syft.syft_installer = ""
+            tool.semgrep.semgrep_prefer_docker = true
+            tool.trufflehog.trufflehog_prefer_docker = true
+            tool.trufflehog.trufflehog_installer = ""
+            mark_template.mark_default.key.SBOM.use = true
+            mark_template.mark_default.key.SAST.use = true
+            mark_template.mark_default.key.SECRET_SCANNER.use = true
+            report_template.terminal_insert.key.SBOM.use = true
+            report_template.terminal_insert.key.SAST.use = true
+            report_template.terminal_insert.key.SECRET_SCANNER.use = true
+            """)
+
+        sample = self.root / "sample.sh"
+        sample.write_text("#!/bin/sh\necho hello\n", encoding="utf-8")
+        sample.chmod(0o755)
+
+        env = {
+            "HOME": str(self.home),
+            "PATH": f"{podman_dir}{os.pathsep}{self.sysbin}",
+            "TMPDIR": str(self.root),
+            "PODMAN_CALLS": str(podman_calls),
+            "STUB_GO_ARCH": host_go_arch(),
+        }
+        proc = subprocess.run(
+            [
+                str(self.chalk),
+                "--no-color",
+                "--no-use-external-config",
+                "--log-level=trace",
+                "insert",
+                str(sample),
+            ],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        combined = proc.stdout + "\n" + proc.stderr
+        self.assertEqual(proc.returncode, 0, combined)
+
+        calls = read_calls(podman_calls)
+        entrypoints = {
+            arg
+            for argv in calls
+            if argv and argv[0] == "run"
+            for arg in argv
+            if arg.startswith("--entrypoint=")
+        }
+        self.assertIn(
+            "--entrypoint=/syft",
+            entrypoints,
+            f"syft did not run via spaced podman path: {calls}\n{combined}",
+        )
+        self.assertIn(
+            "--entrypoint=semgrep",
+            entrypoints,
+            f"semgrep did not run via spaced podman path: {calls}\n{combined}",
+        )
+        self.assertIn(
+            "--entrypoint=trufflehog",
+            entrypoints,
+            f"trufflehog did not run via spaced podman path: {calls}\n{combined}",
+        )
+        self.assertIn("stub-pkg", combined)
+        self.assertIn(
+            f"find_syft: using container runtime for running syft: {stub_podman}",
+            combined,
+        )
+
     def test_mixed_host_non_podman_prefers_docker(self):
         mixed_dir = self.root / "mixed_insert"
         mixed_dir.mkdir()

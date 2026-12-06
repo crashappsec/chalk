@@ -216,6 +216,9 @@ proc getContainerExeLocation*(): string =
 proc containerExe(args: seq[Box], unused = ConfigState(nil)): Option[Box] =
   return some(pack(getContainerExeLocation()))
 
+proc shellQuote(args: seq[Box], unused = ConfigState(nil)): Option[Box] =
+  return some(pack(quoteShellPosix(unpack[string](args[0]))))
+
 proc canonicalizeTool(args: seq[Box], usued = ConfigState(nil)): Option[Box] =
   let
     tool = unpack[string](args[0])
@@ -397,6 +400,12 @@ Find non-chalked podman executable path.
 Find the active non-chalked container runtime executable path (podman when
 running under `chalk podman`, otherwise docker, falling back to whichever
 runtime is available).
+""",
+      @["chalk"]),
+     ("shell_quote(string) -> string",
+      BuiltInFn(shellQuote),
+      """
+Quote a string as a single POSIX shell argument.
 """,
       @["chalk"]),
      ("canonicalize_tool(string, `x) -> `x",
