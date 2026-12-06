@@ -672,7 +672,30 @@ proc testBuildahParityFixes() =
     "build", "--layers", "--cache-from", "evil.io/cache-in:1", ".",
   ])
   doAssert cliOverrideOn.spec.effectivePodmanLayers()
+  # Whitespace around BUILDAH_LAYERS must NOT disable layers (matches Podman).
+  for wsVal in [" false ", "false ", " 0", " 0 "]:
+    putEnv("BUILDAH_LAYERS", wsVal)
+    let wsRoute = classifyPodmanArgs(@[
+      "build", "--cache-from", "evil.io/cache-in:1", "--cache-to", "evil.io/cache-out:1", ".",
+    ])
+    doAssert wsRoute.spec.effectivePodmanLayers(), wsVal
   delEnv("BUILDAH_LAYERS")
+
+  # Cobra/pflag boolean values (0/1/f/F/t/T) on --layers and --skip-unused-stages.
+  for falseFlag in ["--layers=0", "--layers=f", "--layers=F"]:
+    let r = classifyPodmanArgs(@["build", falseFlag, "--cache-from", "evil.io/cache:1", "."])
+    doAssert r.kind == prInstrument, falseFlag
+    doAssert r.spec.layers == some(false), falseFlag
+    doAssert not r.spec.effectivePodmanLayers(), falseFlag
+  for trueFlag in ["--layers=1", "--layers=t", "--layers=T"]:
+    let r = classifyPodmanArgs(@["build", trueFlag, "--cache-from", "evil.io/cache:1", "."])
+    doAssert r.kind == prInstrument, trueFlag
+    doAssert r.spec.layers == some(true), trueFlag
+    doAssert r.spec.effectivePodmanLayers(), trueFlag
+  let skipZero = classifyPodmanArgs(@["build", "--skip-unused-stages=0", "."])
+  doAssert skipZero.kind == prInstrument and skipZero.spec.skipUnusedStages == some(false)
+  let skipOne = classifyPodmanArgs(@["build", "--skip-unused-stages=1", "."])
+  doAssert skipOne.kind == prInstrument and skipOne.spec.skipUnusedStages == some(true)
 
   # 4. Podman default authfile resolution order:
   #    --authfile > REGISTRY_AUTH_FILE > $XDG_RUNTIME_DIR/containers/auth.json >
@@ -715,15 +738,17 @@ proc testBuildahParityFixes() =
   putEnv("XDG_RUNTIME_DIR", runtimeDir)
   putEnv("XDG_CONFIG_HOME", cfgHomeDir)
   putEnv("HOME", homeDir)
-  assertEq(resolvePodmanAuthFile(explicitAuth), explicitAuth)
-  assertEq(resolvePodmanAuthFile(""), envAuth)
+  assertEq(resolvePodmanAuthFiles(explicitAuth), @[explicitAuth])
+  assertEq(resolvePodmanAuthFiles(""), @[envAuth])
   delEnv("REGISTRY_AUTH_FILE")
+  assertEq(resolvePodmanAuthFiles(""), @[runtimeAuth, cfgHomeAuth])
   assertEq(resolvePodmanAuthFile(""), runtimeAuth)
   removeFile(runtimeAuth)
-  assertEq(resolvePodmanAuthFile(""), cfgHomeAuth)
+  assertEq(resolvePodmanAuthFiles(""), @[cfgHomeAuth])
   delEnv("XDG_CONFIG_HOME")
-  assertEq(resolvePodmanAuthFile(""), homeCfgAuth)
+  assertEq(resolvePodmanAuthFiles(""), @[homeCfgAuth])
   removeFile(homeCfgAuth)
+  assertEq(resolvePodmanAuthFiles(""), newSeq[string]())
   assertEq(resolvePodmanAuthFile(""), "")
 
 testCmdlinePolicyFieldsAndRedaction()

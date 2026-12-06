@@ -13,6 +13,8 @@ import std/[
   strutils,
   tables,
 ]
+when defined(posix):
+  import std/posix
 import ".."/[
   collect,
   policy/configuration,
@@ -165,28 +167,35 @@ proc effectivePodmanLayers*(spec: podman_types.PodmanBuildSpec): bool =
   ## layers are disabled, Podman ignores `--cache-from` and `--cache-to`.
   if spec.layers.isSome():
     return spec.layers.get()
-  let envVal = getEnv("BUILDAH_LAYERS").strip().toLowerAscii()
+  let envVal = getEnv("BUILDAH_LAYERS").toLowerAscii()
   if envVal in ["false", "0"]:
     return false
   if envVal in ["true", "1"]:
     return true
   return true
 
-proc resolvePodmanAuthFile*(authFile = ""): string =
-  ## Resolve Podman's registry auth file following Podman's search precedence:
-  ## explicit `--authfile`, `REGISTRY_AUTH_FILE`, `$XDG_RUNTIME_DIR/containers/auth.json`,
-  ## then `${XDG_CONFIG_HOME:-$HOME/.config}/containers/auth.json`.
+proc resolvePodmanAuthFiles*(authFile = ""): seq[string] =
+  ## Resolve Podman's registry auth files following containers/image search
+  ## precedence: explicit `--authfile` or `REGISTRY_AUTH_FILE` are exclusive;
+  ## otherwise search `$XDG_RUNTIME_DIR/containers/auth.json` (or
+  ## `/run/containers/<uid>/auth.json` when `XDG_RUNTIME_DIR` is unset on POSIX)
+  ## followed by `${XDG_CONFIG_HOME:-$HOME/.config}/containers/auth.json`.
   ## Does not fall back to Docker daemon or `~/.docker/config.json`.
   if authFile != "":
-    return authFile
+    return @[authFile]
   let envAuth = getEnv("REGISTRY_AUTH_FILE")
   if envAuth != "":
-    return envAuth
+    return @[envAuth]
   let runtimeDir = getEnv("XDG_RUNTIME_DIR")
   if runtimeDir != "":
     let runtimeAuth = runtimeDir / "containers" / "auth.json"
     if fileExists(runtimeAuth):
-      return runtimeAuth
+      result.add(runtimeAuth)
+  else:
+    when defined(posix):
+      let uidAuth = "/run/containers/" & $geteuid() & "/auth.json"
+      if fileExists(uidAuth):
+        result.add(uidAuth)
   let configHome = getEnv("XDG_CONFIG_HOME")
   let configBase =
     if configHome != "": configHome
@@ -195,8 +204,13 @@ proc resolvePodmanAuthFile*(authFile = ""): string =
       if home != "": home / ".config" else: ""
   if configBase != "":
     let configAuth = configBase / "containers" / "auth.json"
-    if fileExists(configAuth):
-      return configAuth
+    if fileExists(configAuth) and configAuth notin result:
+      result.add(configAuth)
+
+proc resolvePodmanAuthFile*(authFile = ""): string =
+  let files = resolvePodmanAuthFiles(authFile)
+  if len(files) > 0:
+    return files[0]
   return ""
 
 proc newPodmanPolicyInvocation*(spec: podman_types.PodmanBuildSpec,
@@ -284,7 +298,7 @@ proc pinPodmanBuildSectionBaseImages(ctx: DockerInvocation,
     return
   if spec.pinnedBaseDigests == nil:
     spec.pinnedBaseDigests = newTable[string, string]()
-  withRegistryAccess(newAuthFileRegistryAccess(resolvePodmanAuthFile(spec.authfile))):
+  withRegistryAccess(newAuthFilesRegistryAccess(resolvePodmanAuthFiles(spec.authfile))):
     for idx, s in ctx.dfSections:
       if s notin builtSections:
         continue

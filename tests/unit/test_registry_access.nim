@@ -61,6 +61,15 @@ proc main() =
     assertEq(tokenFor(accessB, image), "Yjpi")
     doAssert tokenFor(accessA, image) != tokenFor(accessB, image)
 
+    let emptyFile = dir / "empty.json"
+    writeFile(emptyFile, """{"auths":{}}""")
+    let
+      mergedFallthrough = newAuthFilesRegistryAccess(@[emptyFile, fileB])
+      mergedPrecedence  = newAuthFilesRegistryAccess(@[fileA, fileB])
+    doAssert not mergedFallthrough.discoverDocker
+    assertEq(tokenFor(mergedFallthrough, image), "Yjpi")
+    assertEq(tokenFor(mergedPrecedence, image), "YTph")
+
     var sources: seq[string]
     withRegistryAccess(accessA):
       for config in image.getConfigs(RegistryUseCase.ReadOnly):

@@ -82,6 +82,9 @@ const
     "--storage-opt",
   ]
 
+proc isExplicitTrueBool(value: string): bool =
+  value in ["1", "t", "T", "true", "TRUE", "True"]
+
 proc isExplicitFalseBool(value: string): bool =
   value in ["0", "f", "F", "false", "FALSE", "False"]
 
@@ -490,7 +493,7 @@ proc canonicalFlagName(spec: BuildFlagSpec): string =
   return spec.names[0]
 
 proc isExplicitBool(value: string): bool =
-  return value in ["true", "True", "TRUE", "false", "False", "FALSE"]
+  return isExplicitTrueBool(value) or isExplicitFalseBool(value)
 
 proc parsePullPolicy(value: string): Option[BasePullPolicy] =
   case value
@@ -882,8 +885,7 @@ proc classifyPodmanArgs*(args: seq[string]): PodmanRoute =
       of bfrForward:
         discard
       of bfrQuiet:
-        quietOutput = matched.kind == fmBare or
-                      value in ["true", "True", "TRUE"]
+        quietOutput = matched.kind == fmBare or isExplicitTrueBool(value)
       of bfrConfidential:
         if value == "":
           return passThrough(args, invalidFlagReason(matched.flagName))
@@ -963,11 +965,9 @@ proc classifyPodmanArgs*(args: seq[string]): PodmanRoute =
         if value != "":
           cacheTo.add(value)
       of bfrLayers:
-        layers = some(matched.kind == fmBare or
-                      value in ["true", "True", "TRUE"])
+        layers = some(matched.kind == fmBare or isExplicitTrueBool(value))
       of bfrSkipUnusedStages:
-        skipUnusedStages = some(matched.kind == fmBare or
-                                value in ["true", "True", "TRUE"])
+        skipUnusedStages = some(matched.kind == fmBare or isExplicitTrueBool(value))
       of bfrSbomLast:
         case matched.flagName
         of "--sbom":

@@ -127,6 +127,28 @@ proc newAuthFileRegistryAccess*(authFile = ""): RegistryAccess =
   result.authFile = path
   result.authConfig = loadRegistryAuthFile(path)
 
+proc newAuthFilesRegistryAccess*(authFiles: seq[string]): RegistryAccess =
+  ## Registry HTTP that merges credentials from `authFiles` in precedence order
+  ## (earlier files take precedence per registry/namespace). Does not read
+  ## Docker daemon, Buildx, or `~/.docker/config.json`.
+  result = newRegistryAccess()
+  result.discoverDocker = false
+  let mergedAuths = newJObject()
+  for i in countdown(high(authFiles), 0):
+    let path = authFiles[i]
+    if path == "":
+      continue
+    let cfg = loadRegistryAuthFile(path)
+    if "auths" in cfg and cfg["auths"].kind == JObject:
+      for k, v in cfg["auths"].pairs():
+        if v.kind == JObject and v{"auth"}.getStr() != "":
+          mergedAuths[k] = v
+  for path in authFiles:
+    if path != "" and fileExists(path):
+      result.authFile = path
+      break
+  result.authConfig = %*{"auths": mergedAuths}
+
 var
   dockerRegistryAccess* = newRegistryAccess()
   currentRegistryAccess = dockerRegistryAccess
