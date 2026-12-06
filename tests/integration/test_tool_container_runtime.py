@@ -15,6 +15,7 @@ active container runtime instead of hardcoding `docker_exe()`:
 Usage: python3 tests/integration/test_tool_container_runtime.py ./chalk
 """
 
+import ctypes.util
 import json
 import os
 from pathlib import Path
@@ -64,6 +65,7 @@ def make_isolated_bin_dir(root: Path) -> Path:
 
 
 STUB_RUNTIME_SCRIPT = """#!/usr/bin/env python3
+import ctypes.util
 import json
 import os
 from pathlib import Path
@@ -437,6 +439,11 @@ class ToolContainerRuntimeTests(unittest.TestCase):
         sample.write_text("#!/bin/sh\necho hello\n", encoding="utf-8")
         sample.chmod(0o755)
 
+        other_preload = (
+            ctypes.util.find_library("m") or "libm.so.6"
+            if platform.system() == "Linux"
+            else "/usr/lib/libfoo.so"
+        )
         env = {
             "HOME": str(self.home),
             "PATH": f"{podman_dir}{os.pathsep}{self.sysbin}",
@@ -444,7 +451,7 @@ class ToolContainerRuntimeTests(unittest.TestCase):
             "PODMAN_CALLS": str(podman_calls),
             "PODMAN_ENV_LOG": str(podman_env_log),
             "STUB_GO_ARCH": host_go_arch(),
-            "LD_PRELOAD": "/usr/lib/libfoo.so:/mnt/curiosity-123/co-monitor",
+            "LD_PRELOAD": f"{other_preload}:/mnt/curiosity-123/co-monitor",
             "CURIOSITY_ROOT": "/mnt/curiosity-123",
             "CURIOSITY_SOCKET_NAME": "/mnt/curiosity-123/sock",
         }
@@ -474,7 +481,8 @@ class ToolContainerRuntimeTests(unittest.TestCase):
         for rec in run_records:
             self.assertIsNone(rec["CURIOSITY_ROOT"], rec)
             self.assertIsNone(rec["CURIOSITY_SOCKET_NAME"], rec)
-            self.assertEqual(rec["LD_PRELOAD"], "/usr/lib/libfoo.so", rec)
+            self.assertEqual(rec["LD_PRELOAD"], other_preload, rec)
+        self.assertIn("stub-pkg", sample.read_text(encoding="utf-8"))
 
     def test_container_exe_during_config_load_prefers_podman_under_chalk_podman(self):
         mixed_dir = self.root / "mixed_config_load"
