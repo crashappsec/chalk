@@ -75,6 +75,16 @@ log_path = os.environ.get(f"{runtime_name.upper()}_CALLS")
 if log_path:
     with Path(log_path).open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(argv) + "\\n")
+env_log_path = os.environ.get(f"{runtime_name.upper()}_ENV_LOG")
+if env_log_path:
+    env_rec = {
+        "argv": argv,
+        "LD_PRELOAD": os.environ.get("LD_PRELOAD"),
+        "CURIOSITY_ROOT": os.environ.get("CURIOSITY_ROOT"),
+        "CURIOSITY_SOCKET_NAME": os.environ.get("CURIOSITY_SOCKET_NAME"),
+    }
+    with Path(env_log_path).open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(env_rec) + "\\n")
 
 if runtime_name == "docker":
     if argv == ["--version"]:
@@ -408,6 +418,102 @@ class ToolContainerRuntimeTests(unittest.TestCase):
             f"find_trufflehog: using container runtime for running trufflehog: {stub_podman}",
             combined,
         )
+
+    def test_podman_scanner_strips_curiosity_env_preserves_other_preload(self):
+        podman_dir = self.root / "podman_curiosity"
+        podman_dir.mkdir()
+        write_stub(podman_dir, "podman")
+        podman_calls = self.root / "podman_curiosity_calls.jsonl"
+        podman_env_log = self.root / "podman_curiosity_env.jsonl"
+
+        self.load_config("""
+            run_sbom_tools = true
+            tool.syft.syft_prefer_docker = true
+            tool.syft.syft_installer = ""
+            mark_template.mark_default.key.SBOM.use = true
+            """)
+
+        sample = self.root / "sample.sh"
+        sample.write_text("#!/bin/sh\necho hello\n", encoding="utf-8")
+        sample.chmod(0o755)
+
+        env = {
+            "HOME": str(self.home),
+            "PATH": f"{podman_dir}{os.pathsep}{self.sysbin}",
+            "TMPDIR": str(self.root),
+            "PODMAN_CALLS": str(podman_calls),
+            "PODMAN_ENV_LOG": str(podman_env_log),
+            "STUB_GO_ARCH": host_go_arch(),
+            "LD_PRELOAD": "/usr/lib/libfoo.so:/mnt/curiosity-123/co-monitor",
+            "CURIOSITY_ROOT": "/mnt/curiosity-123",
+            "CURIOSITY_SOCKET_NAME": "/mnt/curiosity-123/sock",
+        }
+        proc = subprocess.run(
+            [
+                str(self.chalk),
+                "--no-color",
+                "--no-use-external-config",
+                "--log-level=trace",
+                "insert",
+                str(sample),
+            ],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        combined = proc.stdout + "\n" + proc.stderr
+        self.assertEqual(proc.returncode, 0, combined)
+
+        env_records = read_calls(podman_env_log)
+        run_records = [
+            rec for rec in env_records if rec["argv"] and rec["argv"][0] == "run"
+        ]
+        self.assertTrue(run_records, f"expected podman run call, got {env_records}")
+        for rec in run_records:
+            self.assertIsNone(rec["CURIOSITY_ROOT"], rec)
+            self.assertIsNone(rec["CURIOSITY_SOCKET_NAME"], rec)
+            self.assertEqual(rec["LD_PRELOAD"], "/usr/lib/libfoo.so", rec)
+
+    def test_container_exe_during_config_load_prefers_podman_under_chalk_podman(self):
+        mixed_dir = self.root / "mixed_config_load"
+        mixed_dir.mkdir()
+        write_stub(mixed_dir, "docker")
+        stub_podman = write_stub(mixed_dir, "podman")
+
+        cfg = self.root / "check_container_exe.c4m"
+        cfg.write_text(
+            'trace("config_load_container_exe=" + container_exe())\n',
+            encoding="utf-8",
+        )
+        env = {
+            "HOME": str(self.home),
+            "PATH": f"{mixed_dir}{os.pathsep}{self.sysbin}",
+            "TMPDIR": str(self.root),
+            "STUB_GO_ARCH": host_go_arch(),
+        }
+        proc = subprocess.run(
+            [
+                str(self.chalk),
+                "--no-color",
+                "--config-file",
+                str(cfg),
+                "--log-level=trace",
+                "podman",
+                "info",
+                "--format",
+                "json",
+            ],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        combined = proc.stdout + "\n" + proc.stderr
+        self.assertEqual(proc.returncode, 0, combined)
+        self.assertIn(f"config_load_container_exe={stub_podman}", combined)
 
     def test_mixed_host_non_podman_prefers_docker(self):
         mixed_dir = self.root / "mixed_insert"

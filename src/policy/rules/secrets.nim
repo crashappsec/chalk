@@ -32,6 +32,7 @@ import std/[
 ]
 import "../.."/[
   config,
+  podman/env,
   types,
   utils/files,
 ]
@@ -507,7 +508,8 @@ proc scanPath(path: string, verify: bool, excludes: seq[string] = @[]): Truffleh
   trace("policy: secrets: " & cmd)
   var output: ExecOutput
   unprivileged:
-    output = runCmdGetEverything("/bin/sh", @["-c", boundedCommand(cmd)])
+    withPodmanSanitizedEnv(commandUsesPodman(cmd)):
+      output = runCmdGetEverything("/bin/sh", @["-c", boundedCommand(cmd)])
   # stdout holds the secrets, so neither output is logged
   result = checkedTrufflehogOutput(output.getExit(), output.getStdout(), output.stderr,
                                    attrGetOpt[string]("tool.trufflehog.trufflehog_timeout").get(""))

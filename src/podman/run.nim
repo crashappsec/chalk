@@ -14,7 +14,10 @@ import ".."/[
   types,
   utils/exe,
 ]
+import "./env"
 import "./types" as podman_types
+
+export env
 
 when defined(posix):
   {.compile: "run.c".}
@@ -52,7 +55,13 @@ proc setPodmanMode*(enabled = true) =
   podmanInvocationActive = enabled
 
 proc isPodmanMode*(): bool =
-  return podmanInvocationActive
+  if podmanInvocationActive:
+    return true
+  if commandName in ["podman", "extract.podman"]:
+    return true
+  if con4mRuntime != nil and getBaseCommandName() == "not_supplied":
+    return attrGetOpt[string]("default_command").get("") == "podman"
+  return false
 
 proc curiosityPreloadPresent*(): bool =
   when defined(posix):
@@ -82,6 +91,7 @@ proc resolvePodmanExe*(silent = false): string =
           podmanExeLocation = ""
       except:
         discard
+  setResolvedPodmanExePath(podmanExeLocation)
   if podmanExeLocation == "" and not silent and not warnedMissingPodman:
     warnedMissingPodman = true
     warn("podman: no command found in PATH. `chalk podman` not available.")

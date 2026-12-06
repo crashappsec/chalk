@@ -18,6 +18,7 @@ import ".."/[
   chalkjson,
   config,
   plugin_api,
+  podman/env,
   run_management,
   types,
   utils/envvars,
@@ -91,7 +92,8 @@ proc runTool*(tool: string, path: string, force = false, record = true,
   if deadline > 0:
     cmd = cmd.withDeadline(deadline, timeout)
   trace(cmd)
-  let
+  var outs: seq[Box]
+  withPodmanSanitizedEnv(commandUsesPodman(cmd)):
     outs = unpack[seq[Box]](c4mSystem(@[pack(cmd)]).get())
 
   let d = ensureRunCallback[ChalkDict](attrGet[CallbackObj](base & ".produce_keys"), outs)
