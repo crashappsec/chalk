@@ -14,7 +14,10 @@ import ".."/[
   types,
   utils/exe,
 ]
+import "./env"
 import "./types" as podman_types
+
+export env
 
 when defined(posix):
   {.compile: "run.c".}
@@ -43,7 +46,22 @@ when defined(posix):
   proc chalk_podman_child_free(child: ptr ChalkPodmanCChild)
     {.importc, cdecl, header: "podman/run.h".}
 
-var podmanExeLocation = ""
+var
+  podmanExeLocation     = ""
+  warnedMissingPodman   = false
+  podmanInvocationActive = false
+
+proc setPodmanMode*(enabled = true) =
+  podmanInvocationActive = enabled
+
+proc isPodmanMode*(): bool =
+  if podmanInvocationActive:
+    return true
+  if commandName in ["podman", "extract.podman"]:
+    return true
+  if con4mRuntime != nil and getBaseCommandName() == "not_supplied":
+    return attrGetOpt[string]("default_command").get("") == "podman"
+  return false
 
 proc curiosityPreloadPresent*(): bool =
   when defined(posix):
@@ -51,7 +69,7 @@ proc curiosityPreloadPresent*(): bool =
   else:
     return false
 
-proc resolvePodmanExe*(): string =
+proc resolvePodmanExe*(silent = false): string =
   ## Locate the genuine podman binary to exec, skipping any candidate that is
   ## itself a chalk binary. This mirrors getDockerExeLocation(): the configured
   ## podman_exe path is prepended ahead of PATH, and ignoreChalkExes sub-scans
@@ -73,8 +91,10 @@ proc resolvePodmanExe*(): string =
           podmanExeLocation = ""
       except:
         discard
-    if podmanExeLocation == "":
-      warn("podman: no command found in PATH. `chalk podman` not available.")
+  setResolvedPodmanExePath(podmanExeLocation)
+  if podmanExeLocation == "" and not silent and not warnedMissingPodman:
+    warnedMissingPodman = true
+    warn("podman: no command found in PATH. `chalk podman` not available.")
   return podmanExeLocation
 
 proc toChildResult(raw: ChalkPodmanCChild): podman_types.ChildResult =

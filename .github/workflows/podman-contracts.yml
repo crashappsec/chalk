@@ -63,6 +63,7 @@ jobs:
           python3 tests/integration/test_podman_native_controls.py "$PWD/chalk"
           python3 tests/integration/test_podman_native_security.py "$PWD/chalk"
           CI_COMMIT_SHA="$(git rev-parse HEAD)" python3 tests/integration/test_podman_startup.py "$PWD/chalk"
+          python3 tests/integration/test_tool_container_runtime.py "$PWD/chalk"
       - name: Upload contract evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # 4.6.2

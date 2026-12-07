@@ -32,10 +32,11 @@ import std/[
 ]
 import "../.."/[
   config,
+  podman/env,
   types,
   utils/files,
 ]
-from "../.."/plugins/externalTool import withDeadline
+from "../.."/plugins/externalTool import prepareToolCommand, withDeadline
 from "../.."/docker/tar import isExcluded, isValidPattern
 import ".."/[
   api,
@@ -470,7 +471,10 @@ proc boundedCommand*(cmd: string, maxStdout = maxOutputBytes,
     "head -c " & $maxStdout & " >&4; } 2>&1 | head -c " & $maxStderr & " >&5; } 3>&1); " &
     "exit ${code:-1}"
 
-proc trufflehogCommand(path: string, verify: bool, excludes: seq[string]): string =
+proc trufflehogCommand(path: string, verify: bool, excludes: seq[string]): tuple[
+    cmd: string,
+    usesPodman: bool,
+  ] =
   ## Reuses the trufflehog tool configuration (docker or local binary,
   ## installer, timeout, `trufflehog_config`) but always in filesystem mode,
   ## stopped by a deadline as the on-demand scans of policy/tools.nim are.
@@ -492,7 +496,7 @@ proc trufflehogCommand(path: string, verify: bool, excludes: seq[string]): strin
   let config = attrGetOpt[string]("tool.trufflehog.trufflehog_config").get("")
   let args = trufflehogArguments(path, verify, exclude, config)
   let timeout = attrGetOpt[string]("tool.trufflehog.trufflehog_timeout").get("")
-  return (exe & " " & args.join(" ")).withDeadline(toolDeadline(timeout))
+  return prepareToolCommand(exe, args.join(" "), toolDeadline(timeout))
 
 var scanned = initTable[string, TrufflehogScan]()
 
@@ -503,11 +507,12 @@ proc scanPath(path: string, verify: bool, excludes: seq[string] = @[]): Truffleh
   let key = $verify & "\0" & path & "\0" & excludes.join("\n")
   if key in scanned:
     return scanned[key]
-  let cmd = trufflehogCommand(path, verify, excludes)
+  let (cmd, usesPodman) = trufflehogCommand(path, verify, excludes)
   trace("policy: secrets: " & cmd)
   var output: ExecOutput
   unprivileged:
-    output = runCmdGetEverything("/bin/sh", @["-c", boundedCommand(cmd)])
+    withPodmanSanitizedEnv(usesPodman):
+      output = runCmdGetEverything("/bin/sh", @["-c", boundedCommand(cmd)])
   # stdout holds the secrets, so neither output is logged
   result = checkedTrufflehogOutput(output.getExit(), output.getStdout(), output.stderr,
                                    attrGetOpt[string]("tool.trufflehog.trufflehog_timeout").get(""))

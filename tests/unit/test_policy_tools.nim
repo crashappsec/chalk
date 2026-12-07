@@ -1,6 +1,7 @@
-import std/[json, strutils]
+import std/[json, os, strutils]
 import ../../src/types
 import ../../src/chalkjson
+import ../../src/podman/env
 import ../../src/policy/api
 import ../../src/plugins/externalTool
 import ../../src/policy/tools
@@ -181,6 +182,35 @@ proc testDeadline() =
   assertEq("PATH=/x:$PATH semgrep scan . 2>/dev/null".withDeadline(60, "/usr/bin/timeout"),
            "/usr/bin/timeout -s TERM 60 /bin/sh -c 'PATH=/x:$PATH semgrep scan . 2>/dev/null'")
 
+proc testPodmanDeadlineDetection() =
+  let previous = resolvedPodmanExePath
+  try:
+    let spacedPodman = "/opt/Podman Tools/podman"
+    setResolvedPodmanExePath(spacedPodman)
+    let quotedPodman = quoteShellPosix(spacedPodman)
+    let semgrepExe = "/usr/bin/timeout -s TERM 300 " & quotedPodman &
+      " run --rm --entrypoint=semgrep docker.io/semgrep/semgrep"
+    let prepared = prepareToolCommand(semgrepExe, "scan --json /work",
+                                      deadline = 360, timeout = "/usr/bin/timeout")
+    doAssert prepared.usesPodman,
+      "Podman must be detected before withDeadline shell-escapes spaced path"
+    doAssert not commandUsesPodman(prepared.cmd),
+      "after withDeadline quoting, raw substring check on wrapped cmd misses spaced path"
+    let trufflehogExe = "/usr/bin/timeout -s TERM 300 " & quotedPodman &
+      " run --rm --entrypoint=trufflehog docker.io/trufflesecurity/trufflehog"
+    let preparedSecrets = prepareToolCommand(trufflehogExe, "filesystem --json /work",
+                                             deadline = 360, timeout = "/usr/bin/timeout")
+    doAssert preparedSecrets.usesPodman
+    let dockerPrepared = prepareToolCommand(
+      "/usr/bin/timeout -s TERM 300 /usr/bin/docker run --rm docker.io/semgrep/semgrep",
+      "scan --json /work",
+      deadline = 360,
+      timeout = "/usr/bin/timeout",
+    )
+    doAssert not dockerPrepared.usesPodman
+  finally:
+    setResolvedPodmanExePath(previous)
+
 proc testPushedOutputs() =
   let mark = ChalkDict()
   mark["SBOM"] = sbomKey("/src")
@@ -201,4 +231,5 @@ testCapFindings()
 testContextOutputs()
 testRunEach()
 testDeadline()
+testPodmanDeadlineDetection()
 testPushedOutputs()
