@@ -91,16 +91,18 @@ proc testContainerignorePrecedence() =
            @["from_root_containerignore"])
   assertEq(ctx.dockerignorePath(cf, preferContainerignore = false), ctx / ".dockerignore")
 
-  # 2. <Containerfile>.dockerignore overrides <dir>/.containerignore for Podman
-  writeFile(cf & ".dockerignore", "from_cf_dockerignore\n")
-  assertEq(ctx.dockerignorePath(cf, preferContainerignore = true), cf & ".dockerignore")
-  assertEq(ctx.dockerignorePath(cf, preferContainerignore = false), cf & ".dockerignore")
-
-  # 1. <Containerfile>.containerignore wins over everything for Podman, ignored by Docker
+  # 2. <Containerfile>.containerignore overrides <dir>/.containerignore for Podman, ignored by Docker
   writeFile(cf & ".containerignore", "from_cf_containerignore\n")
   assertEq(ctx.dockerignorePath(cf, preferContainerignore = true), cf & ".containerignore")
   assertEq(loadDockerignore(ctx, cf, preferContainerignore = true).patterns,
            @["from_cf_containerignore"])
+  assertEq(ctx.dockerignorePath(cf, preferContainerignore = false), ctx / ".dockerignore")
+
+  # 1. <Containerfile>.dockerignore wins over <Containerfile>.containerignore (Buildah 1.45.2 order)
+  writeFile(cf & ".dockerignore", "from_cf_dockerignore\n")
+  assertEq(ctx.dockerignorePath(cf, preferContainerignore = true), cf & ".dockerignore")
+  assertEq(loadDockerignore(ctx, cf, preferContainerignore = true).patterns,
+           @["from_cf_dockerignore"])
   assertEq(ctx.dockerignorePath(cf, preferContainerignore = false), cf & ".dockerignore")
 
 testParse()

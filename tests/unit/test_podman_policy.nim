@@ -839,6 +839,63 @@ proc testDec7ReviewFixes() =
   let remoteImplicit = classifyPodmanPolicySubcommand(@["build", "-f", "https://example.com/Containerfile"])
   doAssert remoteImplicit.route.isNone()
 
+  # 5. Platform-verified local cached digest lookup (Buildah libimage parity).
+  let
+    amd64Stub = tmpDir / "podman-amd64"
+    arm64V8Stub = tmpDir / "podman-arm64v8"
+    noPlatStub = tmpDir / "podman-noplat"
+    cachedDigest = "e".repeat(64)
+  writeFile(amd64Stub,
+    "#!/bin/sh\nprintf '[{\"Os\":\"linux\",\"Architecture\":\"amd64\",\"RepoDigests\":[\"docker.io/library/alpine@sha256:" &
+    cachedDigest & "\"]}]\\n'\n")
+  inclFilePermissions(amd64Stub, {fpUserExec})
+  writeFile(arm64V8Stub,
+    "#!/bin/sh\nprintf '[{\"Os\":\"linux\",\"Architecture\":\"arm64\",\"Variant\":\"v8\",\"RepoDigests\":[\"docker.io/library/alpine@sha256:" &
+    cachedDigest & "\"]}]\\n'\n")
+  inclFilePermissions(arm64V8Stub, {fpUserExec})
+  writeFile(noPlatStub,
+    "#!/bin/sh\nprintf '[{\"RepoDigests\":[\"docker.io/library/alpine@sha256:" &
+    cachedDigest & "\"]}]\\n'\n")
+  inclFilePermissions(noPlatStub, {fpUserExec})
+
+  # Same platform -> accepts local cached digest.
+  var matchSpec = classifyPodmanArgs(@["build", "--platform", "linux/amd64", "--pull=never", "."]).spec
+  let matchCtx = newPodmanPolicyInvocation(matchSpec, "FROM alpine:3.20\n",
+                                           target = some(cpLinuxAmd64))
+  matchCtx.pinPodmanBuildSectionBaseImages(matchSpec, amd64Stub)
+  assertEq(matchCtx.dfSections[0].image.digest, cachedDigest)
+
+  # Variant normalization (linux/arm64/v8 == linux/arm64) -> accepts local cached digest.
+  var v8Spec = classifyPodmanArgs(@["build", "--platform", "linux/arm64", "--pull=never", "."]).spec
+  let v8Ctx = newPodmanPolicyInvocation(v8Spec, "FROM alpine:3.20\n",
+                                        target = some(cpLinuxArm64))
+  v8Ctx.pinPodmanBuildSectionBaseImages(v8Spec, arm64V8Stub)
+  assertEq(v8Ctx.dfSections[0].image.digest, cachedDigest)
+
+  # Different requested --platform (arm64 vs cached amd64) -> rejects cached digest.
+  var mismatchSpec = classifyPodmanArgs(@["build", "--platform", "linux/arm64", "--pull=never", "."]).spec
+  let mismatchCtx = newPodmanPolicyInvocation(mismatchSpec, "FROM alpine:3.20\n",
+                                              target = some(cpLinuxArm64))
+  mismatchCtx.pinPodmanBuildSectionBaseImages(mismatchSpec, amd64Stub)
+  assertEq(mismatchCtx.dfSections[0].image.digest, "")
+
+  # Different FROM --platform=linux/arm64 on amd64 build -> rejects cached amd64 digest.
+  var stagePlatSpec = classifyPodmanArgs(@["build", "--platform", "linux/amd64", "--pull=never", "."]).spec
+  let stagePlatCtx = newPodmanPolicyInvocation(
+    stagePlatSpec,
+    "FROM --platform=linux/arm64 alpine:3.20\n",
+    target = some(cpLinuxAmd64),
+  )
+  stagePlatCtx.pinPodmanBuildSectionBaseImages(stagePlatSpec, amd64Stub)
+  assertEq(stagePlatCtx.dfSections[0].image.digest, "")
+
+  # Missing Os/Architecture in inspect output -> leaves digest unknown.
+  var noPlatSpec = classifyPodmanArgs(@["build", "--platform", "linux/amd64", "--pull=missing", "."]).spec
+  let noPlatCtx = newPodmanPolicyInvocation(noPlatSpec, "FROM alpine:3.20\n",
+                                            target = some(cpLinuxAmd64))
+  noPlatCtx.pinPodmanBuildSectionBaseImages(noPlatSpec, noPlatStub)
+  assertEq(noPlatCtx.dfSections[0].image.digest, "")
+
 testCmdlinePolicyFieldsAndRedaction()
 testItem1RefusedMetadataAndOnError()
 testSharedSubjectExtractionAndStageReachability()

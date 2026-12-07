@@ -1500,6 +1500,38 @@ def run_all() -> None:
         assert len(build_calls(res_imp_bad)) == 0, res_imp_bad["calls"]
         assert policy_results(res_imp_bad)[0]["result"] == "blocked", res_imp_bad
 
+        # 15d. Cached local digest for a different platform must not be approved
+        #      for cross-platform --platform or FROM --platform builds.
+        other_arch = "arm64" if BINARY_ARCH == "amd64" else "amd64"
+        res_cross_plat = invoke(
+            root,
+            fake_dir,
+            "r5_cross_platform_rejects_host_cached_digest",
+            ["build", "--platform", f"linux/{other_arch}", "--pull=never", "__CTX__"],
+            digest_only_cfg,
+            containerfile='FROM alpine:3.20\nCMD ["/bin/true"]\n',
+        )
+        assert res_cross_plat["returncode"] == 1, res_cross_plat
+        assert len(build_calls(res_cross_plat)) == 0, res_cross_plat["calls"]
+        assert policy_results(res_cross_plat)[0]["result"] == "blocked", res_cross_plat
+
+        res_from_cross_plat = invoke(
+            root,
+            fake_dir,
+            "r5_from_cross_platform_rejects_host_cached_digest",
+            ["build", "--pull=never", "__CTX__"],
+            digest_only_cfg,
+            containerfile=(
+                f"FROM --platform=linux/{other_arch} alpine:3.20\n"
+                'CMD ["/bin/true"]\n'
+            ),
+        )
+        assert res_from_cross_plat["returncode"] == 1, res_from_cross_plat
+        assert len(build_calls(res_from_cross_plat)) == 0, res_from_cross_plat["calls"]
+        assert (
+            policy_results(res_from_cross_plat)[0]["result"] == "blocked"
+        ), res_from_cross_plat
+
     print("ALL PODMAN POLICY INTEGRATION TESTS PASSED")
 
 

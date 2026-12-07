@@ -257,25 +257,38 @@ proc policyNeedsBaseDigest(): bool =
 proc inspectLocalPodmanRepoDigests(exe: string, image: DockerImage): tuple[
     present: bool,
     digests: seq[DockerImage],
+    platform: DockerPlatform,
   ] =
   if exe == "":
-    return (false, @[])
+    return (false, @[], nil)
   let inspected = runCaptured(exe, @["image", "inspect", image.asRepoRef(), "--format", "json"])
   if inspected.child.kind != podman_types.ceExited or inspected.child.exitCode != 0:
-    return (false, @[])
+    return (false, @[], nil)
   try:
     let arr = parseJson(inspected.stdout)
     if arr.kind != JArray or arr.len == 0 or arr[0].kind != JObject:
-      return (false, @[])
+      return (false, @[], nil)
+    let
+      osVal      = arr[0]{"Os"}.getStr().toLowerAscii()
+      archVal    = arr[0]{"Architecture"}.getStr().toLowerAscii()
+      variantVal = arr[0]{"Variant"}.getStr().toLowerAscii()
+      localPlat  = if osVal != "" and archVal != "":
+                     DockerPlatform(
+                       os:           osVal,
+                       architecture: archVal,
+                       variant:      variantVal,
+                     ).normalize()
+                   else:
+                     DockerPlatform(nil)
     let repoDigestsNode = arr[0]{"RepoDigests"}
     var rawDigests: seq[string]
     if repoDigestsNode != nil and repoDigestsNode.kind == JArray:
       for entry in repoDigestsNode:
         if entry.kind == JString:
           rawDigests.add(entry.getStr())
-    return (true, parseImages(rawDigests, defaultTag = image.tag))
+    return (true, parseImages(rawDigests, defaultTag = image.tag), localPlat)
   except CatchableError:
-    return (false, @[])
+    return (false, @[], nil)
 
 proc selectLocalDigest(image: DockerImage, localDigests: seq[DockerImage]): string =
   var sameRepo, sameRegistry, other: seq[DockerImage]
@@ -317,6 +330,7 @@ proc pinPodmanBuildSectionBaseImages*(ctx: DockerInvocation,
         continue
       if s.image.isPinned():
         continue
+      let stagePlatforms = s.platformsOrDefault(ctx.platforms)
       var resolvedDigest = ""
       var skipRemoteFallback = false
       if spec.pullPolicy in {podman_types.bppNever, podman_types.bppMissing}:
@@ -329,18 +343,27 @@ proc pinPodmanBuildSectionBaseImages*(ctx: DockerInvocation,
           skipRemoteFallback = true
         elif exe != "":
           let local = inspectLocalPodmanRepoDigests(exe, s.image)
-          if local.present:
+          let stagePlatKnown = len(stagePlatforms) == 1 and stagePlatforms[0].isKnown()
+          let platformMatches =
+            local.present and
+            stagePlatKnown and
+            local.platform.isKnown() and
+            local.platform == stagePlatforms[0]
+          if platformMatches:
             resolvedDigest = selectLocalDigest(s.image, local.digests)
             # With --pull=missing or --pull=never, Podman builds from its local
-            # cached image when present; do not substitute a different remote tag.
+            # cached image when present for the stage's effective platform; do
+            # not substitute a different remote tag.
             skipRemoteFallback = true
           elif spec.pullPolicy == podman_types.bppNever:
             skipRemoteFallback = true
+          elif local.present and (not local.platform.isKnown() or not stagePlatKnown):
+            # Local image exists, but its platform or the stage's effective
+            # platform could not be established; leave the digest unknown.
+            skipRemoteFallback = true
       if resolvedDigest == "" and not skipRemoteFallback:
         try:
-          let
-            platforms = s.platformsOrDefault(ctx.platforms)
-            fetched   = fetchListOrImageManifest(s.image, platforms)
+          let fetched = fetchListOrImageManifest(s.image, stagePlatforms)
           resolvedDigest = fetched.asImage().digest
         except CatchableError:
           trace("podman policy: could not pin " & $s.image & " due to: " &
