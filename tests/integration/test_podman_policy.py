@@ -2,7 +2,7 @@
 """End-to-end integration tests for Podman build & push policy parity (Phase 2b Items 1 & 2)."""
 
 import hashlib
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -1538,14 +1538,18 @@ def run_all() -> None:
         # 15e. Matching platform with explicit `--platform` + `--pull=missing`:
         #      Buildah upgrades to `newer`, so a stale cached digest (`b*64`) must
         #      NOT be approved when the registry serves a newer digest.
+        config_bytes = json.dumps({"os": "linux", "architecture": BINARY_ARCH}).encode(
+            "utf-8"
+        )
+        config_digest = hashlib.sha256(config_bytes).hexdigest()
         manifest_bytes = json.dumps(
             {
                 "schemaVersion": 2,
                 "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
                 "config": {
                     "mediaType": "application/vnd.docker.container.image.v1+json",
-                    "size": 2,
-                    "digest": "sha256:" + hashlib.sha256(b"{}").hexdigest(),
+                    "size": len(config_bytes),
+                    "digest": f"sha256:{config_digest}",
                 },
                 "layers": [],
             }
@@ -1554,12 +1558,18 @@ def run_all() -> None:
         assert remote_digest != "b" * 64
 
         class MockRegistryHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def do_HEAD(self):
                 if self.path == "/v2/":
                     self.send_response(200)
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-                if self.path == "/v2/alpine/manifests/3.20":
+                if self.path in (
+                    "/v2/alpine/manifests/3.20",
+                    f"/v2/alpine/manifests/sha256:{remote_digest}",
+                ):
                     self.send_response(200)
                     self.send_header(
                         "Content-Type",
@@ -1570,14 +1580,19 @@ def run_all() -> None:
                     self.end_headers()
                     return
                 self.send_response(404)
+                self.send_header("Content-Length", "0")
                 self.end_headers()
 
             def do_GET(self):
                 if self.path == "/v2/":
                     self.send_response(200)
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-                if self.path == "/v2/alpine/manifests/3.20":
+                if self.path in (
+                    "/v2/alpine/manifests/3.20",
+                    f"/v2/alpine/manifests/sha256:{remote_digest}",
+                ):
                     self.send_response(200)
                     self.send_header(
                         "Content-Type",
@@ -1589,27 +1604,25 @@ def run_all() -> None:
                     self.wfile.write(manifest_bytes)
                     return
                 if self.path.startswith("/v2/alpine/blobs/"):
-                    body = json.dumps(
-                        {"os": "linux", "architecture": BINARY_ARCH}
-                    ).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Content-Length", str(len(config_bytes)))
                     self.end_headers()
-                    self.wfile.write(body)
+                    self.wfile.write(config_bytes)
                     return
                 self.send_response(404)
+                self.send_header("Content-Length", "0")
                 self.end_headers()
 
             def log_message(self, format, *args):
                 return
 
-        srv = HTTPServer(("127.0.0.1", 0), MockRegistryHandler)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), MockRegistryHandler)
         port = srv.server_address[1]
         thread = threading.Thread(target=srv.serve_forever, daemon=True)
         thread.start()
         try:
-            ref = f"localhost:{port}/alpine:3.20"
+            ref = f"127.0.0.1:{port}/alpine:3.20"
             # Policy allows ONLY stale cached `b*64`: must block because remote moved.
             res_stale_block = invoke(
                 root,
