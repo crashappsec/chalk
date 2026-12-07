@@ -149,6 +149,11 @@ proc resolvePolicyContainerfile*(spec: podman_types.PodmanBuildSpec): tuple[
 
   if candidate == "" or not fileExists(candidate):
     raise newException(ValueError, "could not locate Containerfile or Dockerfile for build policy")
+  if candidate.endsWith(".in"):
+    raise newException(
+      ValueError,
+      "Containerfile preprocessing (*.in) is not supported for Podman build policy evaluation",
+    )
 
   result.containerfilePath = candidate
   result.text = readFile(candidate)
@@ -287,10 +292,11 @@ proc selectLocalDigest(image: DockerImage, localDigests: seq[DockerImage]): stri
     return remote.digest
   return ""
 
-proc pinPodmanBuildSectionBaseImages(ctx: DockerInvocation,
+proc pinPodmanBuildSectionBaseImages*(ctx: DockerInvocation,
                                      spec: var podman_types.PodmanBuildSpec,
                                      exe = "",
-                                     allStages = false) =
+                                     allStages = false,
+                                     canInspectLocalStore = true) =
   if len(ctx.platforms) == 0:
     return
   let builtSections = ctx.builtDockerSections(allStages)
@@ -313,15 +319,23 @@ proc pinPodmanBuildSectionBaseImages(ctx: DockerInvocation,
         continue
       var resolvedDigest = ""
       var skipRemoteFallback = false
-      if exe != "" and spec.pullPolicy in {podman_types.bppNever, podman_types.bppMissing}:
-        let local = inspectLocalPodmanRepoDigests(exe, s.image)
-        if local.present:
-          resolvedDigest = selectLocalDigest(s.image, local.digests)
-          # With --pull=missing or --pull=never, Podman builds from its local
-          # cached image when present; do not substitute a different remote tag.
+      if spec.pullPolicy in {podman_types.bppNever, podman_types.bppMissing}:
+        if not canInspectLocalStore:
+          # Alternate Podman store or remote connection (`--root`, `--runroot`,
+          # `--connection`, `--url`, `--remote`, `--imagestore`,
+          # `--storage-driver`, `--storage-opt`, `--transient-store`): do not
+          # inspect the default local store or substitute a remote digest that
+          # may differ from the target store's cached tag.
           skipRemoteFallback = true
-        elif spec.pullPolicy == podman_types.bppNever:
-          skipRemoteFallback = true
+        elif exe != "":
+          let local = inspectLocalPodmanRepoDigests(exe, s.image)
+          if local.present:
+            resolvedDigest = selectLocalDigest(s.image, local.digests)
+            # With --pull=missing or --pull=never, Podman builds from its local
+            # cached image when present; do not substitute a different remote tag.
+            skipRemoteFallback = true
+          elif spec.pullPolicy == podman_types.bppNever:
+            skipRemoteFallback = true
       if resolvedDigest == "" and not skipRemoteFallback:
         try:
           let
@@ -433,7 +447,8 @@ proc addPodmanPolicyContexts*(input: var PolicyInput,
 proc evaluatePodmanBuildPolicies*(spec: var podman_types.PodmanBuildSpec,
                                   target: Option[ChalkPlatform] = none(ChalkPlatform),
                                   exe = "",
-                                  initErr = "") =
+                                  initErr = "",
+                                  canInspectLocalStore = true) =
   if not podmanPolicyEnabled():
     return
   let allStages = not spec.skipUnusedStages.get(true)
@@ -460,7 +475,8 @@ proc evaluatePodmanBuildPolicies*(spec: var podman_types.PodmanBuildSpec,
       raise newException(ValueError, resolveErr)
     let ctx = newPodmanPolicyInvocation(capturedSpec, resolvedDfText, resolvedDfPath, target)
     if needsBaseDigest:
-      ctx.pinPodmanBuildSectionBaseImages(capturedSpec, exe, allStages = allStages)
+      ctx.pinPodmanBuildSectionBaseImages(capturedSpec, exe, allStages = allStages,
+                                          canInspectLocalStore = canInspectLocalStore)
     result = ctx.buildSubjects(allStages = allStages)
     if initErr != "":
       # Keep evaluating image and registry subjects even when host collection

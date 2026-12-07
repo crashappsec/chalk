@@ -5,6 +5,18 @@ import ../../src/docker/[dockerfile, ids, policy_subjects]
 import ../../src/policy/[api, engine, summary]
 import ../../src/podman/[binding, chalk_platform, cmdline, exec as podman_exec, notice, policy, report, types as podman_types]
 
+proc linkInsertCommand(path: seq[string])
+    {.exportc: "runCmdInsert", cdecl.} =
+  discard
+
+proc linkExtractCommand(path: seq[string])
+    {.exportc: "runCmdExtract", cdecl.} =
+  discard
+
+proc linkDeleteCommand(path: seq[string])
+    {.exportc: "runCmdDelete", cdecl.} =
+  discard
+
 template assertEq(a, b: untyped) =
   doAssert a == b, $a & " != " & $b
 
@@ -751,6 +763,82 @@ proc testBuildahParityFixes() =
   assertEq(resolvePodmanAuthFiles(""), newSeq[string]())
   assertEq(resolvePodmanAuthFile(""), "")
 
+proc testDec7ReviewFixes() =
+  # 1. Unknown mount fallback must keep the --target stage boundary.
+  let unknownMountRoute = classifyPodmanArgs(@["build", "--target", "release", "."])
+  doAssert unknownMountRoute.kind == prInstrument
+  let unknownMountCtx = newPodmanPolicyInvocation(
+    unknownMountRoute.spec,
+    "FROM alpine:3.20 AS base\n" &
+    "FROM base AS release\n" &
+    "FROM evil.io/debug:1 AS debug\n",
+  )
+  unknownMountCtx.dfSections[1].unknownMount = true
+  assertEq(unknownMountCtx.buildSubjects().repos(), @["from:alpine"])
+
+  # 2. Store/connection global options disable local podman image inspect.
+  for storeArgs in [
+    @["--root", "/alt/store", "build", "."],
+    @["--connection", "remote-prod", "build", "."],
+    @["--transient-store", "build", "."],
+    @["--remote", "build", "."],
+  ]:
+    let sub = classifyPodmanPolicySubcommand(storeArgs)
+    doAssert sub.route.isSome() and sub.route.get().kind == prInstrument, $storeArgs
+    doAssert not sub.canLocalPushScan, $storeArgs
+  let nonStore = classifyPodmanPolicySubcommand(@["--log-level=error", "build", "."])
+  doAssert nonStore.route.isSome() and nonStore.canLocalPushScan
+  let transientOff = classifyPodmanPolicySubcommand(@["--transient-store=false", "build", "."])
+  doAssert transientOff.route.isSome() and transientOff.canLocalPushScan
+
+  let tmpDir = createTempDir("chalk-podman-dec7-", "")
+  defer: removeDir(tmpDir)
+
+  let
+    inspectLog = tmpDir / "inspect.log"
+    stubPodman = tmpDir / "podman"
+  writeFile(stubPodman,
+    "#!/bin/sh\necho \"$@\" >> \"" & inspectLog & "\"\n" &
+    "printf '[{\"RepoDigests\":[\"docker.io/library/alpine@sha256:" & "e".repeat(64) & "\"]}]\\n'\n")
+  inclFilePermissions(stubPodman, {fpUserExec})
+  var storeSpec = classifyPodmanArgs(@["build", "."]).spec
+  let storeCtx = newPodmanPolicyInvocation(storeSpec, "FROM alpine:3.20\n")
+  storeCtx.pinPodmanBuildSectionBaseImages(storeSpec, stubPodman,
+                                           canInspectLocalStore = false)
+  doAssert not fileExists(inspectLog), "must not inspect default local store for alternate store"
+  assertEq(storeCtx.dfSections[0].image.digest, "")
+
+  # 3. Containerfile.in preprocessing files route through policy.on_error.
+  let cfIn = tmpDir / "Containerfile.in"
+  writeFile(cfIn, "#include \"base.inc\"\nFROM alpine:3.20\n")
+  var inSpec = classifyPodmanArgs(@["build", "-f", cfIn, tmpDir]).spec
+  var inFailed = false
+  try:
+    discard resolvePolicyContainerfile(inSpec)
+  except ValueError:
+    inFailed = "preprocessing (*.in)" in getCurrentExceptionMsg()
+  doAssert inFailed, "expected *.in Containerfile to fail closed for policy.on_error"
+
+  # 4. Implicit build context with `-f path/Containerfile` (omitted positional context).
+  let subDir = tmpDir / "nested"
+  createDir(subDir)
+  let nestedCf = subDir / "Containerfile"
+  writeFile(nestedCf, "FROM alpine:3.20\n")
+  let implicitSub = classifyPodmanPolicySubcommand(@["build", "-f", nestedCf])
+  doAssert implicitSub.route.isSome() and implicitSub.route.get().kind == prInstrument
+  assertEq(implicitSub.route.get().spec.contextArg, subDir)
+  assertEq(implicitSub.route.get().spec.containerfileArg, nestedCf)
+  let resolvedImplicit = resolvePolicyContainerfile(implicitSub.route.get().spec)
+  assertEq(resolvedImplicit.contextDir, subDir)
+  assertEq(resolvedImplicit.containerfilePath, nestedCf)
+
+  let bareImplicit = classifyPodmanPolicySubcommand(@["build", "-f", "Containerfile"])
+  doAssert bareImplicit.route.isSome() and bareImplicit.route.get().kind == prInstrument
+  assertEq(bareImplicit.route.get().spec.contextArg, ".")
+
+  let remoteImplicit = classifyPodmanPolicySubcommand(@["build", "-f", "https://example.com/Containerfile"])
+  doAssert remoteImplicit.route.isNone()
+
 testCmdlinePolicyFieldsAndRedaction()
 testItem1RefusedMetadataAndOnError()
 testSharedSubjectExtractionAndStageReachability()
@@ -758,3 +846,4 @@ testItem2MarkMetadataAndPushParity()
 testReviewRegressionFixes()
 testRound2ConsensusFixes()
 testBuildahParityFixes()
+testDec7ReviewFixes()

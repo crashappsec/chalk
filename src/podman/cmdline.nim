@@ -72,6 +72,7 @@ const
   podmanStoreOrRemoteFlags = [
     "-r",
     "--remote",
+    "--transient-store",
     "-c",
     "--connection",
     "--url",
@@ -118,11 +119,11 @@ proc rememberLeadingFlag(target: var Option[SafeFlagName], raw: string) =
     target = safeFlagName(raw)
 
 proc isStoreOrRemoteFlag(cur: string): bool =
-  for flag in ["-r", "--remote"]:
+  for flag in ["-r", "--remote", "--transient-store"]:
     if cur == flag or cur.startsWith(flag & "="):
       return isTrueBoolFlag(cur, flag)
   for flag in podmanStoreOrRemoteFlags:
-    if flag in ["-r", "--remote"]:
+    if flag in ["-r", "--remote", "--transient-store"]:
       continue
     if cur == flag or cur.startsWith(flag & "=") or
        (flag == "-c" and cur.startsWith("-c") and len(cur) > 2):
@@ -814,7 +815,8 @@ proc classifyTransfer(args: seq[string], kind: PodmanRouteKind,
     ),
   )
 
-proc classifyPodmanArgs*(args: seq[string]): PodmanRoute =
+proc classifyPodmanArgs*(args: seq[string],
+                         allowImplicitFileContext = false): PodmanRoute =
   if len(args) == 0:
     return quietPassThrough(args)
   # `podman push IMAGE [DESTINATION]`, `podman pull IMAGE`
@@ -1004,10 +1006,20 @@ proc classifyPodmanArgs*(args: seq[string]): PodmanRoute =
     return passThrough(args, invalidFlagReason("--platform"))
   if formatSeen and imageFormat.toLowerAscii() notin ["oci", "docker"]:
     return passThrough(args, invalidFlagReason("--format"))
-  if len(positionals) != 1:
+  var
+    contextValue = ""
+    contextIndex = -1
+  if len(positionals) == 1:
+    contextValue = positionals[0].value
+    contextIndex = positionals[0].index
+  elif allowImplicitFileContext and len(positionals) == 0 and fileSeen:
+    if looksRemoteContext(fileArg):
+      return passThrough(args, PodmanSkipReason(kind: psrNonLocalContext))
+    let implicitDir = parentDir(fileArg)
+    contextValue = if implicitDir == "": "." else: implicitDir
+  else:
     return passThrough(args, PodmanSkipReason(kind: psrOperandUnavailable))
-  let context = positionals[0]
-  if looksRemoteContext(context.value):
+  if looksRemoteContext(contextValue):
     return passThrough(args, PodmanSkipReason(kind: psrNonLocalContext))
 
   return PodmanRoute(
@@ -1020,7 +1032,7 @@ proc classifyPodmanArgs*(args: seq[string]): PodmanRoute =
       originalArgs:       args,
       reportArgs:         reportArgs,
       confidentialArgs:   confidentialArgs,
-      contextArg:         context.value,
+      contextArg:         contextValue,
       containerfileArg:   fileArg,
       tags:               tags,
       requestedPlatform:  parseCommandPlatform(platform),
@@ -1037,7 +1049,7 @@ proc classifyPodmanArgs*(args: seq[string]): PodmanRoute =
       pullPolicy:         pullPolicy,
       fileValueIndex:     fileValueIndex,
       fileEqualsPrefix:   filePrefix,
-      contextIndex:       context.index,
+      contextIndex:       contextIndex,
       dashDashIndex:      dashDashIndex,
       sbom:               sbom,
       authfile:           authfile,
@@ -1048,12 +1060,13 @@ proc classifyPodmanPolicySubcommand*(args: seq[string]): tuple[
     route: Option[PodmanRoute],
     canLocalPushScan: bool,
   ] =
-  ## For passthrough Podman invocations with supported leading global flags or
+  ## For passthrough Podman invocations with supported leading global flags,
   ## recognized aliases (`podman image build`, `podman image push`,
   ## `podman buildx build`, `podman --log-level=error build`,
-  ## `podman --remote build`, etc.), strip the prefix and classify the inner
-  ## `build` or `push` subcommand so policy evaluation inspects real subjects
-  ## and registry targets instead of falling back to a generic collection error.
+  ## `podman --remote build`, etc.), or implicit build context with `-f`,
+  ## strip the prefix and classify the inner `build` or `push` subcommand so
+  ## policy evaluation inspects real subjects and registry targets instead of
+  ## falling back to a generic collection error.
   let targetOpt = noticeTarget(args)
   if targetOpt.isNone():
     return (none(PodmanRoute), false)
@@ -1077,9 +1090,7 @@ proc classifyPodmanPolicySubcommand*(args: seq[string]): tuple[
       # real Containerfile or push destination instead of falling back to on_error.
       continue
     normalized.add(tok)
-  if normalized == args:
-    return (none(PodmanRoute), false)
-  let inner = classifyPodmanArgs(normalized)
+  let inner = classifyPodmanArgs(normalized, allowImplicitFileContext = true)
   if inner.kind in {prInstrument, prPush}:
     return (some(inner), target.canLocalPushScan)
   return (none(PodmanRoute), false)

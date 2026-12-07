@@ -303,7 +303,8 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
   if podmanPolicyEnabled():
     proc evaluateParsedBuildPolicy(spec: var podman_types.PodmanBuildSpec,
                                    reportArgs: seq[string],
-                                   confidentialArgs: seq[podman_types.PodmanConfidentialArg]) =
+                                   confidentialArgs: seq[podman_types.PodmanConfidentialArg],
+                                   canInspectLocalStore = true) =
       setFullCommandName("build")
       setArgs(reportArgs)
       forceReportKeys(["_OP_ARTIFACT_TYPE", "PODMAN_IMAGE_ID"])
@@ -317,7 +318,8 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
       except CatchableError:
         initErr = "could not initialize build collection: " & getCurrentExceptionMsg()
       try:
-        evaluatePodmanBuildPolicies(spec, spec.requestedPlatform, exe, initErr = initErr)
+        evaluatePodmanBuildPolicies(spec, spec.requestedPlatform, exe, initErr = initErr,
+                                    canInspectLocalStore = canInspectLocalStore)
       except PolicyViolation as e:
         podmanPolicyBlocked(reportArgs, confidentialArgs,
                             spec.quietOutput, e.msg)
@@ -344,7 +346,8 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
           let mergedConf = route.confidentialArgs & inner.confidentialArgs
           policyConfidential = mergedConf
           policyQuiet = inner.spec.quietOutput
-          evaluateParsedBuildPolicy(inner.spec, route.reportArgs, mergedConf)
+          evaluateParsedBuildPolicy(inner.spec, route.reportArgs, mergedConf,
+                                    canInspectLocalStore = sub.canLocalPushScan)
         elif sub.route.isSome() and sub.route.get().kind == prPush:
           let inner = sub.route.get()
           let mergedConf = route.confidentialArgs & inner.confidentialArgs

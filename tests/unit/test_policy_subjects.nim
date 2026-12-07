@@ -5,9 +5,11 @@ import ../../src/policy/api
 import ../../src/docker/policy_subjects
 import ../../src/docker/dockerfile
 
-proc invocation(dockerfile: string, contexts: openArray[(string, string)] = []): DockerInvocation =
+proc invocation(dockerfile: string, contexts: openArray[(string, string)] = [],
+                target = ""): DockerInvocation =
   result = DockerInvocation(cmd: DockerCmd.build,
                             inDockerFile: dockerfile,
+                            foundTarget: target,
                             foundLabels: newOrderedTable[string, string](),
                             dfDirectives: newOrderedTable[string, string](),
                             foundExtraContexts: newOrderedTable[string, string]())
@@ -123,6 +125,16 @@ proc testMountedImages() =
   let copies = unpack[seq[ChalkDict]](ctx.formatCopyImages()[""])
   doAssert copies.len == 2
   doAssert unpack[bool](copies[0]["mount"]) and "src" notin copies[0]
+  # unknown mount fallback stops at the selected --target stage boundary
+  let targetCtx = invocation(
+    "FROM busybox AS pre\n" &
+    "FROM alpine AS release\n" &
+    "RUN --mount=type=bind,from=${DYN},target=/t true\n" &
+    "FROM evil/debug:1 AS debug\n",
+    target = "release",
+  )
+  doAssert targetCtx.buildSubjects().repos() == @["from:busybox", "from:alpine"],
+    $targetCtx.buildSubjects().repos()
 
 proc extracted(data: string): ChalkObj =
   ChalkObj(extract: unpack[ChalkDict](parseJson(data).nimJsonToBox()))

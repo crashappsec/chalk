@@ -1415,6 +1415,91 @@ def run_all() -> None:
             "trailing-reg.example" in t for t in inspect_targets
         ), f"unexpected inspect of trailing stage: {inspect_targets}"
 
+        # 15. Dec-7 review regressions:
+        # 15a. Alternate store (--root / --connection) must not inspect default store
+        #      for digest-based golden_images policies.
+        res_alt_store = invoke(
+            root,
+            fake_dir,
+            "r5_alt_store_no_default_inspect",
+            ["--root", str(root / "alt-store"), "build", "--pull=missing", "__CTX__"],
+            digest_only_cfg,
+            containerfile='FROM alpine:3.20\nCMD ["/bin/true"]\n',
+        )
+        assert res_alt_store["returncode"] == 1, res_alt_store
+        assert len(build_calls(res_alt_store)) == 0, res_alt_store["calls"]
+        alt_inspects = [
+            c["argv"]
+            for c in res_alt_store["calls"]
+            if c["argv"][:2] == ["image", "inspect"]
+        ]
+        assert (
+            len(alt_inspects) == 0
+        ), f"unexpected default-store inspect for --root: {alt_inspects}"
+
+        # 15b. Containerfile.in preprocessing files route through policy.on_error.
+        in_dir = root / "in_case"
+        in_dir.mkdir()
+        cf_in = in_dir / "Containerfile.in"
+        cf_in.write_text('#include "base.inc"\nFROM alpine:3.20\n', encoding="utf-8")
+        res_in_block = invoke(
+            root,
+            fake_dir,
+            "r5_containerfile_in_blocks",
+            ["build", "-f", str(cf_in), str(in_dir)],
+            golden_policy(mode="enforce", on_error="block"),
+            containerfile='FROM alpine:3.20\nCMD ["/bin/true"]\n',
+        )
+        assert res_in_block["returncode"] == 1, res_in_block
+        assert len(build_calls(res_in_block)) == 0, res_in_block["calls"]
+        assert policy_results(res_in_block)[0]["result"] == "blocked", res_in_block
+
+        res_in_allow = invoke(
+            root,
+            fake_dir,
+            "r5_containerfile_in_allows_on_error_allow",
+            ["build", "-f", str(cf_in), str(in_dir)],
+            golden_policy(mode="enforce", on_error="allow"),
+            containerfile='FROM alpine:3.20\nCMD ["/bin/true"]\n',
+        )
+        assert res_in_allow["returncode"] == 0, res_in_allow
+        assert len(build_calls(res_in_allow)) == 1, res_in_allow["calls"]
+
+        # 15c. Implicit build context with `-f path/Containerfile` (no positional arg).
+        imp_ok_dir = root / "implicit_ctx_ok"
+        imp_ok_dir.mkdir()
+        imp_ok_cf = imp_ok_dir / "Containerfile"
+        imp_ok_cf.write_text('FROM alpine:3.20\nCMD ["/bin/true"]\n', encoding="utf-8")
+        res_imp_ok = invoke(
+            root,
+            fake_dir,
+            "r5_implicit_context_pass",
+            ["build", "-f", str(imp_ok_cf)],
+            golden_policy(mode="enforce", on_error="block"),
+            containerfile='FROM alpine:3.20\nCMD ["/bin/true"]\n',
+        )
+        assert res_imp_ok["returncode"] == 0, res_imp_ok
+        assert len(build_calls(res_imp_ok)) == 1, res_imp_ok["calls"]
+        assert policy_results(res_imp_ok)[0]["result"] == "pass", res_imp_ok
+
+        imp_bad_dir = root / "implicit_ctx_bad"
+        imp_bad_dir.mkdir()
+        imp_bad_cf = imp_bad_dir / "Containerfile"
+        imp_bad_cf.write_text(
+            'FROM evil.io/bad:1\nCMD ["/bin/true"]\n', encoding="utf-8"
+        )
+        res_imp_bad = invoke(
+            root,
+            fake_dir,
+            "r5_implicit_context_block",
+            ["build", "-f", str(imp_bad_cf)],
+            golden_policy(mode="enforce", on_error="block"),
+            containerfile='FROM alpine:3.20\nCMD ["/bin/true"]\n',
+        )
+        assert res_imp_bad["returncode"] == 1, res_imp_bad
+        assert len(build_calls(res_imp_bad)) == 0, res_imp_bad["calls"]
+        assert policy_results(res_imp_bad)[0]["result"] == "blocked", res_imp_bad
+
     print("ALL PODMAN POLICY INTEGRATION TESTS PASSED")
 
 

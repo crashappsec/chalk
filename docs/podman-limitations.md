@@ -63,8 +63,13 @@ Docker, with the following contract and remaining limitations:
   for subsequent `podman push` checks. Non-root stages in multi-stage builds
   only record registry digests when pinned in the Containerfile or resolved
   during build policy evaluation.
-- **Out-of-scope commands (follow-up):** `podman manifest push` and direct
-  `buildah bud` invocations are not yet policy-gated.
+- **Out-of-scope commands and deferred Podman features (follow-up):** `podman manifest push` and direct
+  `buildah bud` invocations are not yet policy-gated. Podman `registries.conf`
+  short-name alias and unqualified-search-registry resolution (`[aliases]` and
+  `unqualified-search-registries`) is deferred to a follow-up PR; unqualified
+  base images normalize to Docker Hub as on Docker. `Containerfile.in` / `*.in`
+  C-preprocessor files are not preprocessed and route through `policy.on_error`
+  until preprocessing is supported.
 - **Redbox / DNS policies:** Policy-controlled Redbox DNS modes (`enable` /
   `disable` / `auto`) are deferred to a follow-up phase.
 

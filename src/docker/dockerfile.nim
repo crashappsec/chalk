@@ -1356,11 +1356,11 @@ proc builtDockerSections*(ctx: DockerInvocation, allStages = false): seq[DockerF
   if len(ctx.dfSections) == 0:
     return @[]
   let target = ctx.getTargetDockerSection()
+  let targetIdx = ctx.dfSections.find(target)
+  let targetSections = if targetIdx >= 0: ctx.dfSections[0 .. targetIdx]
+                       else: ctx.dfSections
   if allStages:
-    let targetIdx = ctx.dfSections.find(target)
-    if targetIdx >= 0:
-      return ctx.dfSections[0 .. targetIdx]
-    return ctx.dfSections
+    return targetSections
   var
     seen:    seq[DockerFileSection]
     pending = @[target]
@@ -1369,7 +1369,7 @@ proc builtDockerSections*(ctx: DockerInvocation, allStages = false): seq[DockerF
     if s in seen:
       continue
     if s.unknownMount:
-      return ctx.dfSections # cannot tell what else it uses
+      return targetSections # cannot tell what else it uses up to target
     seen.add(s)
     pending.add(ctx.stageDependencies(s))
   return ctx.dfSections.filterIt(it in seen)
