@@ -69,7 +69,9 @@ Docker, with the following contract and remaining limitations:
   `unqualified-search-registries`) is deferred to a follow-up PR; unqualified
   base images normalize to Docker Hub as on Docker. `Containerfile.in` / `*.in`
   C-preprocessor files are not preprocessed and route through `policy.on_error`
-  until preprocessing is supported.
+  until preprocessing is supported. 32-bit ARM variant-specific offline builds
+  (such as `linux/arm/v6` under `--pull=never`) are unsupported for local
+  digest verification because Podman's `image inspect` omits `Variant`.
 - **Redbox / DNS policies:** Policy-controlled Redbox DNS modes (`enable` /
   `disable` / `auto`) are deferred to a follow-up phase.
 

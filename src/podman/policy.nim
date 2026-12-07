@@ -158,12 +158,26 @@ proc resolvePolicyContainerfile*(spec: podman_types.PodmanBuildSpec): tuple[
   result.containerfilePath = candidate
   result.text = readFile(candidate)
 
+proc podmanTargetPlatformArg(spec: podman_types.PodmanBuildSpec): DockerPlatform =
+  if spec.buildArgs == nil or "TARGETPLATFORM" notin spec.buildArgs:
+    return nil
+  let raw = spec.buildArgs["TARGETPLATFORM"].strip()
+  if raw == "":
+    return nil
+  let parsed = parseDockerPlatform(raw)
+  if parsed.isKnown():
+    return parsed
+  return nil
+
 proc podmanTargetDockerPlatform(spec: podman_types.PodmanBuildSpec,
                                 target: Option[ChalkPlatform]): DockerPlatform =
   if target.isSome():
     return parseDockerPlatform($target.get())
   if spec.requestedPlatform.isSome():
     return parseDockerPlatform($spec.requestedPlatform.get())
+  let argPlatform = podmanTargetPlatformArg(spec)
+  if argPlatform != nil:
+    return argPlatform
   return getSystemBuildPlatform()
 
 proc effectivePodmanLayers*(spec: podman_types.PodmanBuildSpec): bool =
@@ -331,9 +345,21 @@ proc pinPodmanBuildSectionBaseImages*(ctx: DockerInvocation,
       if s.image.isPinned():
         continue
       let stagePlatforms = s.platformsOrDefault(ctx.platforms)
+      let explicitPlatform =
+        spec.requestedPlatform.isSome() or
+        podmanTargetPlatformArg(spec) != nil or
+        s.platform != nil
+      # Buildah 1.45.2 (`libimage/pull.go`) upgrades `--pull=missing` to
+      # `newer` whenever an explicit platform (`--platform`,
+      # `--build-arg TARGETPLATFORM`, or `FROM --platform=...`) is requested,
+      # refreshing a stale cached tag from the registry even if the cached
+      # image matches the requested architecture.
+      let useLocalCache =
+        spec.pullPolicy == podman_types.bppNever or
+        (spec.pullPolicy == podman_types.bppMissing and not explicitPlatform)
       var resolvedDigest = ""
       var skipRemoteFallback = false
-      if spec.pullPolicy in {podman_types.bppNever, podman_types.bppMissing}:
+      if useLocalCache:
         if not canInspectLocalStore:
           # Alternate Podman store or remote connection (`--root`, `--runroot`,
           # `--connection`, `--url`, `--remote`, `--imagestore`,
@@ -351,9 +377,9 @@ proc pinPodmanBuildSectionBaseImages*(ctx: DockerInvocation,
             local.platform == stagePlatforms[0]
           if platformMatches:
             resolvedDigest = selectLocalDigest(s.image, local.digests)
-            # With --pull=missing or --pull=never, Podman builds from its local
-            # cached image when present for the stage's effective platform; do
-            # not substitute a different remote tag.
+            # With --pull=never, or --pull=missing without an explicit platform,
+            # Podman builds from its local cached image when present for the
+            # stage's effective platform; do not substitute a different remote tag.
             skipRemoteFallback = true
           elif spec.pullPolicy == podman_types.bppNever:
             skipRemoteFallback = true

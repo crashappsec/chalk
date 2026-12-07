@@ -889,12 +889,72 @@ proc testDec7ReviewFixes() =
   stagePlatCtx.pinPodmanBuildSectionBaseImages(stagePlatSpec, amd64Stub)
   assertEq(stagePlatCtx.dfSections[0].image.digest, "")
 
-  # Missing Os/Architecture in inspect output -> leaves digest unknown.
-  var noPlatSpec = classifyPodmanArgs(@["build", "--platform", "linux/amd64", "--pull=missing", "."]).spec
-  let noPlatCtx = newPodmanPolicyInvocation(noPlatSpec, "FROM alpine:3.20\n",
+  # Missing Os/Architecture in inspect output (no explicit platform) -> leaves digest unknown.
+  var noPlatSpec = classifyPodmanArgs(@["build", "--pull=missing", "."]).spec
+  let noPlatCtx = newPodmanPolicyInvocation(noPlatSpec, "FROM 127.0.0.1:1/alpine:3.20\n",
                                             target = some(cpLinuxAmd64))
   noPlatCtx.pinPodmanBuildSectionBaseImages(noPlatSpec, noPlatStub)
   assertEq(noPlatCtx.dfSections[0].image.digest, "")
+
+  # 6. --build-arg TARGETPLATFORM sets the default target platform when --platform is omitted.
+  var targetArgSpec = classifyPodmanArgs(@[
+    "build", "--build-arg", "TARGETPLATFORM=linux/arm64", "--pull=never", ".",
+  ]).spec
+  let targetArgCtx = newPodmanPolicyInvocation(targetArgSpec, "FROM alpine:3.20\n")
+  assertEq($targetArgCtx.platforms, @["linux/arm64"])
+  targetArgCtx.pinPodmanBuildSectionBaseImages(targetArgSpec, amd64Stub)
+  assertEq(targetArgCtx.dfSections[0].image.digest, "")
+  targetArgCtx.pinPodmanBuildSectionBaseImages(targetArgSpec, arm64V8Stub)
+  assertEq(targetArgCtx.dfSections[0].image.digest, cachedDigest)
+
+  # Explicit --platform takes precedence over --build-arg TARGETPLATFORM.
+  var platWinsSpec = classifyPodmanArgs(@[
+    "build", "--platform", "linux/amd64",
+    "--build-arg", "TARGETPLATFORM=linux/arm64", "--pull=never", ".",
+  ]).spec
+  let platWinsCtx = newPodmanPolicyInvocation(platWinsSpec, "FROM alpine:3.20\n")
+  assertEq($platWinsCtx.platforms, @["linux/amd64"])
+
+  # 7. Buildah PullPolicyNewer upgrade: explicit platform + --pull=missing must NOT
+  #    accept a matching-arch cached digest without validating against the registry.
+  let
+    local127Stub = tmpDir / "podman-127-amd64"
+  writeFile(local127Stub,
+    "#!/bin/sh\nprintf '[{\"Os\":\"linux\",\"Architecture\":\"amd64\",\"RepoDigests\":[\"127.0.0.1:1/alpine@sha256:" &
+    cachedDigest & "\"]}]\\n'\n")
+  inclFilePermissions(local127Stub, {fpUserExec})
+
+  # Plain --pull=missing (no explicit platform) uses cached local digest.
+  var plainMissingSpec = classifyPodmanArgs(@["build", "--pull=missing", "."]).spec
+  let plainMissingCtx = newPodmanPolicyInvocation(
+    plainMissingSpec, "FROM 127.0.0.1:1/alpine:3.20\n", target = some(cpLinuxAmd64))
+  plainMissingCtx.pinPodmanBuildSectionBaseImages(plainMissingSpec, local127Stub)
+  assertEq(plainMissingCtx.dfSections[0].image.digest, cachedDigest)
+
+  # Explicit --platform + --pull=missing upgrades to newer: unreachable registry leaves digest unknown.
+  var explicitMissingSpec = classifyPodmanArgs(@[
+    "build", "--platform", "linux/amd64", "--pull=missing", ".",
+  ]).spec
+  let explicitMissingCtx = newPodmanPolicyInvocation(
+    explicitMissingSpec, "FROM 127.0.0.1:1/alpine:3.20\n")
+  explicitMissingCtx.pinPodmanBuildSectionBaseImages(explicitMissingSpec, local127Stub)
+  assertEq(explicitMissingCtx.dfSections[0].image.digest, "")
+
+  # FROM --platform=... + --pull=missing also upgrades to newer.
+  var fromPlatMissingSpec = classifyPodmanArgs(@["build", "--pull=missing", "."]).spec
+  let fromPlatMissingCtx = newPodmanPolicyInvocation(
+    fromPlatMissingSpec, "FROM --platform=linux/amd64 127.0.0.1:1/alpine:3.20\n")
+  fromPlatMissingCtx.pinPodmanBuildSectionBaseImages(fromPlatMissingSpec, local127Stub)
+  assertEq(fromPlatMissingCtx.dfSections[0].image.digest, "")
+
+  # --build-arg TARGETPLATFORM + --pull=missing also upgrades to newer.
+  var argMissingSpec = classifyPodmanArgs(@[
+    "build", "--build-arg", "TARGETPLATFORM=linux/amd64", "--pull=missing", ".",
+  ]).spec
+  let argMissingCtx = newPodmanPolicyInvocation(
+    argMissingSpec, "FROM 127.0.0.1:1/alpine:3.20\n")
+  argMissingCtx.pinPodmanBuildSectionBaseImages(argMissingSpec, local127Stub)
+  assertEq(argMissingCtx.dfSections[0].image.digest, "")
 
 testCmdlinePolicyFieldsAndRedaction()
 testItem1RefusedMetadataAndOnError()

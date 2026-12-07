@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """End-to-end integration tests for Podman build & push policy parity (Phase 2b Items 1 & 2)."""
 
+import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
@@ -8,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 
 BINARY = Path(sys.argv[1]).resolve()
 
@@ -1531,6 +1534,157 @@ def run_all() -> None:
         assert (
             policy_results(res_from_cross_plat)[0]["result"] == "blocked"
         ), res_from_cross_plat
+
+        # 15e. Matching platform with explicit `--platform` + `--pull=missing`:
+        #      Buildah upgrades to `newer`, so a stale cached digest (`b*64`) must
+        #      NOT be approved when the registry serves a newer digest.
+        manifest_bytes = json.dumps(
+            {
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+                "config": {
+                    "mediaType": "application/vnd.docker.container.image.v1+json",
+                    "size": 2,
+                    "digest": "sha256:" + hashlib.sha256(b"{}").hexdigest(),
+                },
+                "layers": [],
+            }
+        ).encode("utf-8")
+        remote_digest = hashlib.sha256(manifest_bytes).hexdigest()
+        assert remote_digest != "b" * 64
+
+        class MockRegistryHandler(BaseHTTPRequestHandler):
+            def do_HEAD(self):
+                if self.path == "/v2/":
+                    self.send_response(200)
+                    self.end_headers()
+                    return
+                if self.path == "/v2/alpine/manifests/3.20":
+                    self.send_response(200)
+                    self.send_header(
+                        "Content-Type",
+                        "application/vnd.docker.distribution.manifest.v2+json",
+                    )
+                    self.send_header("Docker-Content-Digest", f"sha256:{remote_digest}")
+                    self.send_header("Content-Length", str(len(manifest_bytes)))
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_GET(self):
+                if self.path == "/v2/":
+                    self.send_response(200)
+                    self.end_headers()
+                    return
+                if self.path == "/v2/alpine/manifests/3.20":
+                    self.send_response(200)
+                    self.send_header(
+                        "Content-Type",
+                        "application/vnd.docker.distribution.manifest.v2+json",
+                    )
+                    self.send_header("Docker-Content-Digest", f"sha256:{remote_digest}")
+                    self.send_header("Content-Length", str(len(manifest_bytes)))
+                    self.end_headers()
+                    self.wfile.write(manifest_bytes)
+                    return
+                if self.path.startswith("/v2/alpine/blobs/"):
+                    body = json.dumps(
+                        {"os": "linux", "architecture": BINARY_ARCH}
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                return
+
+        srv = HTTPServer(("127.0.0.1", 0), MockRegistryHandler)
+        port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            ref = f"localhost:{port}/alpine:3.20"
+            # Policy allows ONLY stale cached `b*64`: must block because remote moved.
+            res_stale_block = invoke(
+                root,
+                fake_dir,
+                "r5_explicit_platform_missing_rejects_stale_cache",
+                [
+                    "build",
+                    "--platform",
+                    f"linux/{BINARY_ARCH}",
+                    "--pull=missing",
+                    "__CTX__",
+                ],
+                digest_only_cfg,
+                containerfile=f'FROM {ref}\nCMD ["/bin/true"]\n',
+            )
+            assert res_stale_block["returncode"] == 1, res_stale_block
+            assert len(build_calls(res_stale_block)) == 0, res_stale_block["calls"]
+            assert (
+                policy_results(res_stale_block)[0]["result"] == "blocked"
+            ), res_stale_block
+
+            # Policy allows ONLY fresh remote digest: must pass.
+            remote_digest_cfg = (
+                "policy {\n"
+                '  mode: "enforce"\n'
+                '  on_error: "block"\n'
+                "  golden_images {\n"
+                "    enabled: true\n"
+                f'    allowed: [("digest", "sha256:{remote_digest}")]\n'
+                "  }\n"
+                "}\n"
+            )
+            res_fresh_pass = invoke(
+                root,
+                fake_dir,
+                "r5_explicit_platform_missing_accepts_fresh_remote",
+                [
+                    "build",
+                    "--platform",
+                    f"linux/{BINARY_ARCH}",
+                    "--pull=missing",
+                    "__CTX__",
+                ],
+                remote_digest_cfg,
+                containerfile=f'FROM {ref}\nCMD ["/bin/true"]\n',
+            )
+            assert res_fresh_pass["returncode"] == 0, res_fresh_pass
+            assert len(build_calls(res_fresh_pass)) == 1, res_fresh_pass["calls"]
+            assert policy_results(res_fresh_pass)[0]["result"] == "pass", res_fresh_pass
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 15f. --build-arg TARGETPLATFORM sets default stage platform when --platform is omitted.
+        res_target_arg_block = invoke(
+            root,
+            fake_dir,
+            "r5_targetplatform_build_arg_rejects_host_cached_digest",
+            [
+                "build",
+                "--build-arg",
+                f"TARGETPLATFORM=linux/{other_arch}",
+                "--pull=never",
+                "__CTX__",
+            ],
+            digest_only_cfg,
+            containerfile='FROM alpine:3.20\nCMD ["/bin/true"]\n',
+        )
+        assert res_target_arg_block["returncode"] == 1, res_target_arg_block
+        assert len(build_calls(res_target_arg_block)) == 0, res_target_arg_block[
+            "calls"
+        ]
+        assert (
+            policy_results(res_target_arg_block)[0]["result"] == "blocked"
+        ), res_target_arg_block
 
     print("ALL PODMAN POLICY INTEGRATION TESTS PASSED")
 
