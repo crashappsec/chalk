@@ -1056,6 +1056,22 @@ proc classifyPodmanArgs*(args: seq[string],
     ),
   )
 
+proc nativePolicyBuildArgs*(args: seq[string], spec: PodmanBuildSpec): Option[seq[string]] =
+  if spec.nativePolicyBases.len == 0:
+    return some(args)
+  # Podman --from only overrides the first FROM. Keep the original argument
+  # order, including global flags, build aliases and the -- delimiter.
+  let target = noticeTarget(args)
+  if spec.nativePolicyBases.len != 1 or 0 notin spec.nativePolicyBases or
+      target.isNone() or target.get().operation != poBuild:
+    return none(seq[string])
+  let base = spec.nativePolicyBases[0]
+  if spec.extraContexts != nil and base in spec.extraContexts:
+    return none(seq[string]) # Buildah substitutes named contexts after --from.
+  var bound = args
+  bound.insert("--from=" & base, target.get().argStart)
+  return some(bound)
+
 proc classifyPodmanPolicySubcommand*(args: seq[string]): tuple[
     route: Option[PodmanRoute],
     canLocalPushScan: bool,

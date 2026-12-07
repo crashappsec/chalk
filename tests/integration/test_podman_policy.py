@@ -75,7 +75,23 @@ while cmd and cmd[0].startswith("-"):
 if cmd[:2] in (["image", "build"], ["image", "push"], ["buildx", "build"]):
     cmd = cmd[1:]
 
+# The manifest and config are readable, but the selected image cannot be
+# materialized. A retry of the original tag can use the cache.
+missing_ref = os.environ.get("PODMAN_POLICY_MISSING_LAYER_REF")
+if missing_ref:
+    if argv[:3] == ["image", "inspect", missing_ref]:
+        print("[]")
+        print(f"Error: {missing_ref}: image not known", file=sys.stderr)
+        sys.exit(125)
+    if (argv[0] == "pull" and argv[-1] == missing_ref) or (
+        cmd[0] == "build" and f"--from={missing_ref}" in cmd
+    ):
+        print("error pulling image layer", file=sys.stderr)
+        sys.exit(125)
+
 if cmd and cmd[0] == "build":
+    if "derived" in record and os.environ.get("PODMAN_POLICY_FAIL_DERIVED"):
+        sys.exit(125)
     if "--iidfile" in cmd:
         Path(cmd[cmd.index("--iidfile") + 1]).write_text("sha256:" + "a" * 64 + "\n")
     sys.exit(0)
@@ -1686,6 +1702,104 @@ def run_all() -> None:
             if BINARY_IS_LINUX_ELF:
                 derived = build_calls(res_fresh_pass)[0]["derived"]
                 assert derived.splitlines()[0] == "FROM " + config_digest, derived
+
+            pinned = f"127.0.0.1:{port}/alpine@sha256:{remote_digest}"
+            missing_layer = {"PODMAN_POLICY_MISSING_LAYER_REF": pinned}
+            build_args = [
+                "build",
+                "--platform",
+                f"linux/{BINARY_ARCH}",
+                "--pull=missing",
+                "--",
+                "__CTX__",
+            ]
+            plain = f'FROM {ref}\nCMD ["/bin/true"]\n'
+            for name, args, config, expect_pin in [
+                ("enforce", build_args, remote_digest_cfg, True),
+                (
+                    "alias",
+                    ["image", "build", "--pull=newer", "--", "__CTX__"],
+                    remote_digest_cfg,
+                    True,
+                ),
+                (
+                    "audit",
+                    build_args,
+                    remote_digest_cfg.replace('"enforce"', '"audit"'),
+                    False,
+                ),
+                (
+                    "glob",
+                    build_args,
+                    remote_digest_cfg.replace(
+                        "allowed: [", f'allowed: [("glob", "{ref}"), '
+                    ),
+                    False,
+                ),
+            ]:
+                result = invoke(
+                    root,
+                    fake_dir,
+                    f"missing_layer_{name}",
+                    args,
+                    config,
+                    containerfile=(
+                        f"FROM {ref} AS builder\nFROM scratch\nCOPY --from=builder /tool /tool\n"
+                        if name == "alias"
+                        else plain
+                    ),
+                    extra_env=missing_layer,
+                )
+                builds = build_calls(result)
+                assert len(builds) == 1, result
+                argv = builds[0]["argv"]
+                assert (f"--from={pinned}" in argv) == expect_pin, argv
+                if expect_pin:
+                    assert argv.index(f"--from={pinned}") < argv.index("--"), argv
+                assert result["returncode"] == (125 if expect_pin else 0), result
+                if name == "enforce" and BINARY_IS_LINUX_ELF:
+                    assert any(
+                        call["argv"][0] == "pull" and call["argv"][-1] == pinned
+                        for call in result["calls"]
+                    ), result["calls"]
+
+            if BINARY_IS_LINUX_ELF:
+                result = invoke(
+                    root,
+                    fake_dir,
+                    "failed_derived_build",
+                    [
+                        "build",
+                        "--platform",
+                        f"linux/{BINARY_ARCH}",
+                        "--pull=missing",
+                        "__CTX__",
+                    ],
+                    remote_digest_cfg,
+                    containerfile=plain,
+                    extra_env={
+                        "PODMAN_POLICY_FRESH_REF": pinned,
+                        "PODMAN_POLICY_FRESH_ID": config_digest,
+                        "PODMAN_POLICY_FAIL_DERIVED": "1",
+                    },
+                )
+                builds = build_calls(result)
+                assert result["returncode"] == 0 and len(builds) == 2, result
+                assert "derived" in builds[0] and "derived" not in builds[1], builds
+                assert f"--from={pinned}" in builds[1]["argv"], builds
+
+            # --from would replace the unused first stage, leaving the approved
+            # second-stage root unbound. Refuse before executing the native build.
+            result = invoke(
+                root,
+                fake_dir,
+                "missing_layer_later_root",
+                build_args,
+                remote_digest_cfg,
+                containerfile="FROM scratch AS unused\n" + plain,
+                extra_env=missing_layer,
+            )
+            assert result["returncode"] == 1 and not build_calls(result), result
 
             # Buildah also refreshes a reachable builder in a multi-stage build
             # with no explicit platform. An early --target keeps single-stage semantics.

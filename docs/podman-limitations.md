@@ -64,6 +64,10 @@ Docker, with the following contract and remaining limitations:
   only record registry digests when pinned in the Containerfile or resolved
   during build policy evaluation. For variant-specific cached images, Chalk uses
   Podman’s local-only platform lookup to verify the inspected image ID.
+  When an enforcing golden-image rule requires a digest, a native retry or
+  passthrough uses `--from` to preserve the approved identity of the first
+  stage. Chalk stops the fallback if any later stage needs a binding or
+  if a named build context would replace the approved image.
 - **Out-of-scope commands and deferred Podman features (follow-up):** `podman manifest push` and direct
   `buildah bud` invocations are not yet policy-gated. Podman `registries.conf`
   short-name alias and unqualified-search-registry resolution (`[aliases]` and

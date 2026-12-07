@@ -63,11 +63,21 @@ proc reportAttemptFailure(spec: podman_types.PodmanBuildSpec, status: int): int 
     discard
   return status
 
+proc nativeArgsOrStop(args: Option[seq[string]], reportArgs: seq[string],
+                      confidential: seq[podman_types.PodmanConfidentialArg],
+                      quiet: bool): seq[string] =
+  if args.isNone():
+    podmanPolicyBlocked(reportArgs, confidential, quiet,
+      "podman: refusing native fallback because --from cannot bind all policy-approved base images")
+  return args.get()
+
 proc failOpenOriginal(exe: string, spec: podman_types.PodmanBuildSpec,
                       step: PodmanAttemptStep,
                       attemptStatus = none(int)): int =
+  let args = nativeArgsOrStop(nativePolicyBuildArgs(spec.originalArgs, spec),
+                              spec.reportArgs, spec.confidentialArgs, spec.quietOutput)
   emitPodmanRetryStart(step, attemptStatus)
-  let retried = runAttached(exe, spec.originalArgs)
+  let retried = runAttached(exe, args)
   if isCancellation(retried):
     return cancellationExit(retried)
   let status = childStatus(retried)
@@ -278,12 +288,13 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
       ))
     return 127
 
-  proc passThroughReplacingSelf(rawArgs: seq[string],
-                                reportArgs: seq[string],
+  var nativeArgs = some(args)
+  proc passThroughReplacingSelf(reportArgs: seq[string],
                                 confidential: seq[podman_types.PodmanConfidentialArg],
                                 quiet = false) {.noreturn.} =
+    let original = nativeArgsOrStop(nativeArgs, reportArgs, confidential, quiet)
     flushPodmanPolicyBeforePassThrough(reportArgs, confidential, quiet)
-    execReplacingSelf(exe, rawArgs)
+    execReplacingSelf(exe, original)
 
   var curiosityNotified = false
   # C execve stripping applies to every wrapped Podman command (build, run,
@@ -320,6 +331,7 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
       try:
         evaluatePodmanBuildPolicies(spec, spec.requestedPlatform, exe, initErr = initErr,
                                     canInspectLocalStore = canInspectLocalStore)
+        nativeArgs = nativePolicyBuildArgs(args, spec)
       except PolicyViolation as e:
         podmanPolicyBlocked(reportArgs, confidentialArgs,
                             spec.quietOutput, e.msg)
@@ -392,11 +404,11 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
                  route.skip.get().operation == poBuild)
   if isBuild and virtualChalkEnabled():
     emitPodmanVirtualBuildNotice()
-    passThroughReplacingSelf(route.originalArgs, route.reportArgs,
+    passThroughReplacingSelf(route.reportArgs,
                              policyConfidential, policyQuiet)
 
   if route.kind == prInstrument and not podmanWrapEntrypointEnabled():
-    passThroughReplacingSelf(route.spec.originalArgs, route.spec.reportArgs,
+    passThroughReplacingSelf(route.spec.reportArgs,
                              route.spec.confidentialArgs, route.spec.quietOutput)
 
   if route.kind in {prInstrument, prPush, prPull}:
@@ -405,7 +417,7 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
   if route.kind == prPassThrough:
     if route.skip.isSome():
       emitPodmanSkip(route.skip.get())
-    passThroughReplacingSelf(route.originalArgs, route.reportArgs,
+    passThroughReplacingSelf(route.reportArgs,
                              policyConfidential, policyQuiet)
 
   case route.kind
@@ -419,7 +431,7 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
   let resolved = resolvePodmanInputs(route.spec, chalkPath)
   if resolved.kind == pirRefused:
     emitPodmanSkip(PodmanSkip(operation: poBuild, reason: resolved.reason))
-    passThroughReplacingSelf(route.spec.originalArgs, route.spec.reportArgs,
+    passThroughReplacingSelf(route.spec.reportArgs,
                              route.spec.confidentialArgs, route.spec.quietOutput)
   var spec = resolved.spec
   disableReportCacheForRun()
@@ -442,7 +454,7 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
   if hostPlatform.kind == phrRefused:
     emitPodmanSkip(PodmanSkip(operation: poBuild,
                              reason: hostPlatform.reason))
-    passThroughReplacingSelf(spec.originalArgs, spec.reportArgs,
+    passThroughReplacingSelf(spec.reportArgs,
                              spec.confidentialArgs, spec.quietOutput)
   spec.guardNoNetwork = guardCanSkipNetwork(info.stdout)
 
@@ -454,7 +466,7 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
   if declaredSkip.isSome():
     emitPodmanSkip(PodmanSkip(operation: poBuild,
                              reason: declaredSkip.get()))
-    passThroughReplacingSelf(spec.originalArgs, spec.reportArgs,
+    passThroughReplacingSelf(spec.reportArgs,
                              spec.confidentialArgs, spec.quietOutput)
 
   var
@@ -474,7 +486,7 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
                              inspected, resolved.target)
   if base.kind == fbdSkip:
     emitPodmanSkip(PodmanSkip(operation: poBuild, reason: base.reason))
-    passThroughReplacingSelf(spec.originalArgs, spec.reportArgs,
+    passThroughReplacingSelf(spec.reportArgs,
                              spec.confidentialArgs, spec.quietOutput)
 
   let startup = podman_exec.planStartup(spec.startup, base.root)
@@ -483,7 +495,7 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
       operation: poBuild,
       reason:    PodmanSkipReason(kind: psrNoStartup),
     ))
-    passThroughReplacingSelf(spec.originalArgs, spec.reportArgs,
+    passThroughReplacingSelf(spec.reportArgs,
                              spec.confidentialArgs, spec.quietOutput)
   spec.startupPlan = some(startup.plan)
 

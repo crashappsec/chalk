@@ -19,6 +19,7 @@ import ".."/[
   collect,
   policy/configuration,
   policy/engine,
+  policy/rules/golden_images,
   policy/summary,
   run_management,
   types,
@@ -245,23 +246,55 @@ proc newPodmanPolicyInvocation*(spec: podman_types.PodmanBuildSpec,
     targetPlatform = podmanTargetDockerPlatform(spec, target),
   )
 
-proc policyNeedsBaseDigest(): bool =
+proc buildDigestPolicies(): Table[string, seq[AllowedImage]] =
   if con4mRuntime == nil:
-    return false
+    return
   try:
     for policy in policyConfigs():
       if not policy.isEvaluated():
         continue
       selectPolicy(policy)
-      if policyBoolSetting(["golden_images", "enabled"], false):
-        for (kind, _) in policyPairsSetting(["golden_images", "allowed"]):
-          if kind == "digest":
-            return true
-  except CatchableError:
-    discard
+      try:
+        let settings = loadGoldenImagesConfig()
+        if settings.isNone():
+          continue
+        let allowed = settings.get().allowed
+        for entry in allowed:
+          if entry.kind == "digest":
+            result[policy.id] = allowed
+            break
+      except CatchableError:
+        # The policy engine reports invalid settings under policy.on_error.
+        discard
   finally:
     selectPolicy(PolicyConfig())
-  return false
+
+proc setNativePolicyBindings(spec: var podman_types.PodmanBuildSpec, ctx: DockerInvocation,
+                             policies: Table[string, seq[AllowedImage]]) =
+  if ctx == nil or policyOutcome == nil or policyOutcome.mode != "enforce":
+    return
+  let root = ctx.getBaseDockerSection()
+  for evaluated in policyOutcome.policies:
+    if evaluated.effectiveMode != "enforce" or "golden_images" notin evaluated.rules:
+      continue
+    if evaluated.id notin policies:
+      continue
+    let allowed = policies[evaluated.id]
+    for idx, section in ctx.dfSections:
+      let image = section.foundImage
+      let digest = section.image.digest
+      if digest == "" or image.isPinned():
+        continue
+      try:
+        # A matching glob approves the original name independently of its digest.
+        if image.checkImage(@[], allowed).result == mrAllowed or
+            image.checkImage(@[digest], allowed).result != mrAllowed:
+          continue
+      except CatchableError:
+        # If a matcher failed, retain the evaluated identity on fallback.
+        discard
+      spec.nativePolicyBases[idx] =
+        if section == root: spec.policyRootImage else: section.image.asRepoDigest()
 
 proc localImagePlatform(exe: string, info: JsonNode,
                         requested: DockerPlatform): DockerPlatform =
@@ -539,15 +572,17 @@ proc evaluatePodmanBuildPolicies*(spec: var podman_types.PodmanBuildSpec,
       resolvedContextDir = spec.contextArg.localDir()
 
   let build = podmanBuildInfo(spec, target, resolvedDfPath)
-  let needsBaseDigest = policyNeedsBaseDigest()
+  let digestPolicies = buildDigestPolicies()
   var capturedSpec = spec
+  var policyCtx: DockerInvocation
   let collect = proc(): PolicyInput =
     if resolveErr != "":
       raise newException(ValueError, resolveErr)
     let ctx = newPodmanPolicyInvocation(capturedSpec, resolvedDfText, resolvedDfPath, target)
-    if needsBaseDigest:
+    if digestPolicies.len > 0:
       ctx.pinPodmanBuildSectionBaseImages(capturedSpec, exe, allStages = allStages,
                                           canInspectLocalStore = canInspectLocalStore)
+      policyCtx = ctx
     result = ctx.buildSubjects(allStages = allStages)
     if initErr != "":
       # Keep evaluating image and registry subjects even when host collection
@@ -570,6 +605,7 @@ proc evaluatePodmanBuildPolicies*(spec: var podman_types.PodmanBuildSpec,
   finally:
     spec.pinnedBaseDigests = capturedSpec.pinnedBaseDigests
     spec.policyRootImage = capturedSpec.policyRootImage
+  spec.setNativePolicyBindings(policyCtx, digestPolicies)
 
 proc normalizePodmanPushTargets*(route: podman_types.PodmanRoute): seq[string] =
   let rawTarget = route.destination.get(route.image)
