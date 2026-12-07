@@ -863,6 +863,7 @@ proc runPodmanExtractSbom*() =
     error("chalk extract podman --sbom-attachment must be a sha256 digest")
     quitChalkWithStatus(1)
 
+  setPodmanMode(true)
   setFullCommandName("extract")
   let exe = resolvePodmanExe()
   initCollection()

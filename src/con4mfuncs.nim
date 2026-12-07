@@ -23,6 +23,7 @@ import "."/[
   config,
   docker/exe,
   normalize,
+  podman/run,
   reporting,
   run_management,
   sinks,
@@ -199,6 +200,25 @@ proc c4mDirSizeUnder(args: seq[Box], unused = ConfigState(nil)): Option[Box] =
 proc dockerExe(args: seq[Box], unused = ConfigState(nil)): Option[Box] =
   return some(pack(getDockerExeLocation()))
 
+proc podmanExe(args: seq[Box], unused = ConfigState(nil)): Option[Box] =
+  return some(pack(resolvePodmanExe(silent = true)))
+
+proc getContainerExeLocation*(): string =
+  if isPodmanMode():
+    result = resolvePodmanExe(silent = true)
+    if result == "":
+      result = getDockerExeLocation(silent = true)
+  else:
+    result = getDockerExeLocation(silent = true)
+    if result == "":
+      result = resolvePodmanExe(silent = true)
+
+proc containerExe(args: seq[Box], unused = ConfigState(nil)): Option[Box] =
+  return some(pack(getContainerExeLocation()))
+
+proc shellQuote(args: seq[Box], unused = ConfigState(nil)): Option[Box] =
+  return some(pack(quoteShellPosix(unpack[string](args[0]))))
+
 proc canonicalizeTool(args: seq[Box], usued = ConfigState(nil)): Option[Box] =
   let
     tool = unpack[string](args[0])
@@ -366,6 +386,26 @@ cannot be read.
       BuiltInFn(dockerExe),
       """
 Find non-chalked docker executable path.
+""",
+      @["chalk"]),
+     ("podman_exe() -> string",
+      BuiltInFn(podmanExe),
+      """
+Find non-chalked podman executable path.
+""",
+      @["chalk"]),
+     ("container_exe() -> string",
+      BuiltInFn(containerExe),
+      """
+Find the active non-chalked container runtime executable path (podman when
+running under `chalk podman`, otherwise docker, falling back to whichever
+runtime is available).
+""",
+      @["chalk"]),
+     ("shell_quote(string) -> string",
+      BuiltInFn(shellQuote),
+      """
+Quote a string as a single POSIX shell argument.
 """,
       @["chalk"]),
      ("canonicalize_tool(string, `x) -> `x",
