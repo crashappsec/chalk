@@ -10,8 +10,9 @@ import std/[
   options,
   os,
   tables,
+  strutils,
 ]
-import "../docker"/dockerfile
+import "../docker"/[dockerfile, ids]
 import "../types" as chalk_types
 import "./exec"
 import "./chalk_platform"
@@ -136,6 +137,7 @@ type
     sbom*:                  PodmanSbomNativeOutputs
     authfile*:              string
     labelInstructions*:     seq[string]
+    policyRootImage*:       string  ## immutable root reference resolved by build policy
     pinnedBaseDigests*:     TableRef[string, string]
 
   PodmanRoute* = object
@@ -182,6 +184,17 @@ type
     signal*:          int
     forwardedSignal*: int
     timedOut*:        bool
+
+proc selectedBuildPlatform*(spec: PodmanBuildSpec): chalk_types.DockerPlatform =
+  if spec.requestedPlatform.isSome():
+    return parseDockerPlatform($spec.requestedPlatform.get())
+  if spec.buildArgs != nil:
+    let raw = spec.buildArgs.getOrDefault("TARGETPLATFORM").strip()
+    if raw != "":
+      let platform = parseDockerPlatform(raw)
+      if platform.isKnown():
+        return platform
+  return nil
 
 proc primaryTag*(spec: PodmanBuildSpec): string =
   if len(spec.tags) > 0:

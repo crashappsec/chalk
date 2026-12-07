@@ -62,16 +62,15 @@ Docker, with the following contract and remaining limitations:
   propagate the bound root base image's registry digest into `DOCKER_BASE_IMAGES`
   for subsequent `podman push` checks. Non-root stages in multi-stage builds
   only record registry digests when pinned in the Containerfile or resolved
-  during build policy evaluation.
+  during build policy evaluation. For variant-specific cached images, Chalk uses
+  Podman’s local-only platform lookup to verify the inspected image ID.
 - **Out-of-scope commands and deferred Podman features (follow-up):** `podman manifest push` and direct
   `buildah bud` invocations are not yet policy-gated. Podman `registries.conf`
   short-name alias and unqualified-search-registry resolution (`[aliases]` and
   `unqualified-search-registries`) is deferred to a follow-up PR; unqualified
   base images normalize to Docker Hub as on Docker. `Containerfile.in` / `*.in`
   C-preprocessor files are not preprocessed and route through `policy.on_error`
-  until preprocessing is supported. 32-bit ARM variant-specific offline builds
-  (such as `linux/arm/v6` under `--pull=never`) are unsupported for local
-  digest verification because Podman's `image inspect` omits `Variant`.
+  until preprocessing is supported.
 - **Redbox / DNS policies:** Policy-controlled Redbox DNS modes (`enable` /
   `disable` / `auto`) are deferred to a follow-up phase.
 

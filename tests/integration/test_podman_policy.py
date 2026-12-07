@@ -42,6 +42,10 @@ argv = sys.argv[1:]
 record = {"argv": argv}
 
 if argv and argv[0] == "build":
+    if "--file" in argv:
+        derived = Path(argv[argv.index("--file") + 1])
+        if derived.name == "Containerfile.chalk":
+            record["derived"] = derived.read_text()
     for idx, tok in enumerate(argv):
         if tok == "--build-context" and idx + 1 < len(argv):
             val = argv[idx + 1].split("=", 1)[1]
@@ -77,11 +81,14 @@ if cmd and cmd[0] == "build":
     sys.exit(0)
 
 if argv[:2] == ["image", "inspect"]:
+    fresh_ref = os.environ.get("PODMAN_POLICY_FRESH_REF")
+    fresh_id = os.environ.get("PODMAN_POLICY_FRESH_ID")
+    fresh = fresh_ref and argv[2] in (fresh_ref, fresh_id)
     print(json.dumps([{
-        "Id": "a" * 64,
-        "Digest": "sha256:" + "b" * 64,
+        "Id": fresh_id if fresh else "a" * 64,
+        "Digest": fresh_ref.split("@")[1] if fresh else "sha256:" + "b" * 64,
         "RepoTags": ["local/app:1", "docker.io/library/alpine:3.20"],
-        "RepoDigests": ["docker.io/library/alpine@sha256:" + "b" * 64],
+        "RepoDigests": [fresh_ref] if fresh else ["docker.io/library/alpine@sha256:" + "b" * 64],
         "Os": "linux",
         "Architecture": os.environ["PODMAN_POLICY_ARCH"],
         "Config": {
@@ -1390,7 +1397,7 @@ def run_all() -> None:
             root,
             fake_dir,
             "r4_unused_stage_not_inspected",
-            ["build", "--target", "release", "__CTX__"],
+            ["build", "--target", "release", "--pull=never", "__CTX__"],
             digest_only_cfg,
             containerfile=(
                 "FROM unused-reg.example/unused:1 AS unused\n"
@@ -1668,10 +1675,35 @@ def run_all() -> None:
                 ],
                 remote_digest_cfg,
                 containerfile=f'FROM {ref}\nCMD ["/bin/true"]\n',
+                extra_env={
+                    "PODMAN_POLICY_FRESH_REF": f"127.0.0.1:{port}/alpine@sha256:{remote_digest}",
+                    "PODMAN_POLICY_FRESH_ID": config_digest,
+                },
             )
             assert res_fresh_pass["returncode"] == 0, res_fresh_pass
             assert len(build_calls(res_fresh_pass)) == 1, res_fresh_pass["calls"]
             assert policy_results(res_fresh_pass)[0]["result"] == "pass", res_fresh_pass
+            if BINARY_IS_LINUX_ELF:
+                derived = build_calls(res_fresh_pass)[0]["derived"]
+                assert derived.splitlines()[0] == "FROM " + config_digest, derived
+
+            # Buildah also refreshes a reachable builder in a multi-stage build
+            # with no explicit platform. An early --target keeps single-stage semantics.
+            stages = f"FROM {ref} AS builder\nFROM scratch\nCOPY --from=builder /tool /tool\n"
+            for target_args, expected in [
+                ([], "blocked"),
+                (["--target", "builder"], "pass"),
+            ]:
+                result = invoke(
+                    root,
+                    fake_dir,
+                    f"implicit_platform_builder_{expected}",
+                    ["build", *target_args, "--pull=missing", "__CTX__"],
+                    digest_only_cfg,
+                    containerfile=stages,
+                )
+                assert policy_results(result)[0]["result"] == expected, result
+                assert len(build_calls(result)) == (expected == "pass"), result
         finally:
             srv.shutdown()
             srv.server_close()

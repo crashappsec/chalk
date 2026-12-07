@@ -43,6 +43,8 @@ try:
       let route = classifyPodmanArgs(@["build", "--platform", $command, root])
       doAssert route.kind == prInstrument
       let inputs = resolvePodmanInputs(route.spec, binary)
+      let fromArg = classifyPodmanArgs(@["build", "--build-arg", "TARGETPLATFORM=" & $command, root])
+      doAssert resolvePodmanInputs(fromArg.spec, binary).kind == inputs.kind
       if command == target:
         doAssert inputs.kind == pirResolved
         doAssert inputs.target == target

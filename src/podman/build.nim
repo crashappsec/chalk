@@ -463,7 +463,8 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
   # Platform compatibility is independent of startup inheritance: an explicit
   # ENTRYPOINT must not skip this check.
   if not rootIsScratch:
-    inspected = fetchBaseImage(exe, rootImage, cancellation, resolved.target,
+    let inspectRef = if spec.policyRootImage != "": spec.policyRootImage else: rootImage
+    inspected = fetchBaseImage(exe, inspectRef, cancellation, resolved.target,
                                spec.pullPolicy,
                                spec.requestedPlatform, spec.startup.rootFromPlatform,
                                spec.startup.effectiveStageCount)

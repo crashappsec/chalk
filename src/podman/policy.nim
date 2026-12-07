@@ -158,26 +158,13 @@ proc resolvePolicyContainerfile*(spec: podman_types.PodmanBuildSpec): tuple[
   result.containerfilePath = candidate
   result.text = readFile(candidate)
 
-proc podmanTargetPlatformArg(spec: podman_types.PodmanBuildSpec): DockerPlatform =
-  if spec.buildArgs == nil or "TARGETPLATFORM" notin spec.buildArgs:
-    return nil
-  let raw = spec.buildArgs["TARGETPLATFORM"].strip()
-  if raw == "":
-    return nil
-  let parsed = parseDockerPlatform(raw)
-  if parsed.isKnown():
-    return parsed
-  return nil
-
 proc podmanTargetDockerPlatform(spec: podman_types.PodmanBuildSpec,
                                 target: Option[ChalkPlatform]): DockerPlatform =
+  let selected = spec.selectedBuildPlatform()
+  if selected != nil:
+    return selected
   if target.isSome():
     return parseDockerPlatform($target.get())
-  if spec.requestedPlatform.isSome():
-    return parseDockerPlatform($spec.requestedPlatform.get())
-  let argPlatform = podmanTargetPlatformArg(spec)
-  if argPlatform != nil:
-    return argPlatform
   return getSystemBuildPlatform()
 
 proc effectivePodmanLayers*(spec: podman_types.PodmanBuildSpec): bool =
@@ -237,12 +224,20 @@ proc newPodmanPolicyInvocation*(spec: podman_types.PodmanBuildSpec,
                                 containerfilePath = "",
                                 target: Option[ChalkPlatform] = none(ChalkPlatform)): DockerInvocation =
   let useLayers = spec.effectivePodmanLayers()
+  var buildArgs = spec.buildArgs
+  if buildArgs != nil and "TARGETPLATFORM" in buildArgs:
+    # Buildah consumes this argument during platform selection. Expansion in
+    # the Containerfile uses the resulting built-in TARGETPLATFORM.
+    buildArgs = newOrderedTable[string, string]()
+    for key, value in spec.buildArgs:
+      if key != "TARGETPLATFORM":
+        buildArgs[key] = value
   newPolicyBuildInvocation(
     dockerfileText = containerfileText,
     dockerfilePath = containerfilePath,
     contextArg     = spec.contextArg,
     target         = spec.target,
-    buildArgs      = spec.buildArgs,
+    buildArgs      = buildArgs,
     extraContexts  = spec.extraContexts,
     cacheFrom      = if useLayers: spec.cacheFrom else: @[],
     cacheTo        = if useLayers: spec.cacheTo else: @[],
@@ -268,41 +263,66 @@ proc policyNeedsBaseDigest(): bool =
     selectPolicy(PolicyConfig())
   return false
 
-proc inspectLocalPodmanRepoDigests(exe: string, image: DockerImage): tuple[
+proc localImagePlatform(exe: string, info: JsonNode,
+                        requested: DockerPlatform): DockerPlatform =
+  let inspected = DockerPlatform(os: info{"Os"}.getStr().toLowerAscii(),
+                                 architecture: info{"Architecture"}.getStr().toLowerAscii(),
+                                 variant: info{"Variant"}.getStr().toLowerAscii())
+  if not inspected.isKnown() or not requested.isKnown():
+    return inspected
+  let platform = requested.normalize()
+  let local = inspected.normalize()
+  if inspected.variant != "" or local.os != platform.os or
+      local.architecture != platform.architecture or
+      (local.architecture != "arm" and platform.variant == ""):
+    return local
+
+  # Podman inspect omits the OCI variant. Have libimage match the local
+  # configuration and confirm it selected the same image we inspected.
+  let imageId = info{"Id"}.getStr()
+  let tags = info{"RepoTags"}
+  if validConfigId(imageId) and tags != nil and tags.kind == JArray:
+    for tag in tags:
+      if tag.kind != JString or tag.getStr() == "":
+        continue
+      # RepoTags contains the store's fully qualified names, even if FROM
+      # used a short name. The explicit transport keeps this a registry
+      # reference, and --policy never confines lookup to the local store.
+      let proof = runCaptured(exe, @["pull", "--quiet", "--policy", "never",
+                                     "--platform", $platform, "docker://" & tag.getStr()])
+      if proof.child.kind == podman_types.ceExited and proof.child.exitCode == 0 and
+          proof.stdout.strip() == imageId:
+        return platform
+      if proof.child.isCancellation():
+        break
+  return nil
+
+proc inspectLocalPodmanRepoDigests(exe: string, image: DockerImage,
+                                   requested: DockerPlatform): tuple[
     present: bool,
+    imageId: string,
     digests: seq[DockerImage],
     platform: DockerPlatform,
   ] =
   if exe == "":
-    return (false, @[], nil)
+    return (false, "", @[], nil)
   let inspected = runCaptured(exe, @["image", "inspect", image.asRepoRef(), "--format", "json"])
   if inspected.child.kind != podman_types.ceExited or inspected.child.exitCode != 0:
-    return (false, @[], nil)
+    return (false, "", @[], nil)
   try:
     let arr = parseJson(inspected.stdout)
     if arr.kind != JArray or arr.len == 0 or arr[0].kind != JObject:
-      return (false, @[], nil)
-    let
-      osVal      = arr[0]{"Os"}.getStr().toLowerAscii()
-      archVal    = arr[0]{"Architecture"}.getStr().toLowerAscii()
-      variantVal = arr[0]{"Variant"}.getStr().toLowerAscii()
-      localPlat  = if osVal != "" and archVal != "":
-                     DockerPlatform(
-                       os:           osVal,
-                       architecture: archVal,
-                       variant:      variantVal,
-                     ).normalize()
-                   else:
-                     DockerPlatform(nil)
+      return (false, "", @[], nil)
+    let verifiedPlatform = localImagePlatform(exe, arr[0], requested)
     let repoDigestsNode = arr[0]{"RepoDigests"}
     var rawDigests: seq[string]
     if repoDigestsNode != nil and repoDigestsNode.kind == JArray:
       for entry in repoDigestsNode:
         if entry.kind == JString:
           rawDigests.add(entry.getStr())
-    return (true, parseImages(rawDigests, defaultTag = image.tag), localPlat)
+    return (true, arr[0]{"Id"}.getStr(), parseImages(rawDigests, defaultTag = image.tag), verifiedPlatform)
   except CatchableError:
-    return (false, @[], nil)
+    return (false, "", @[], nil)
 
 proc selectLocalDigest(image: DockerImage, localDigests: seq[DockerImage]): string =
   var sameRepo, sameRegistry, other: seq[DockerImage]
@@ -331,6 +351,11 @@ proc pinPodmanBuildSectionBaseImages*(ctx: DockerInvocation,
     return
   if spec.pinnedBaseDigests == nil:
     spec.pinnedBaseDigests = newTable[string, string]()
+  let
+    rootSection = ctx.getBaseDockerSection()
+    # Buildah counts every stage through --target, including unused stages.
+    buildSelectsPlatform = ctx.getTargetDockerSection() != ctx.dfSections[0] or
+                           spec.selectedBuildPlatform() != nil
   withRegistryAccess(newAuthFilesRegistryAccess(resolvePodmanAuthFiles(spec.authfile))):
     for idx, s in ctx.dfSections:
       if s notin builtSections:
@@ -345,19 +370,12 @@ proc pinPodmanBuildSectionBaseImages*(ctx: DockerInvocation,
       if s.image.isPinned():
         continue
       let stagePlatforms = s.platformsOrDefault(ctx.platforms)
-      let explicitPlatform =
-        spec.requestedPlatform.isSome() or
-        podmanTargetPlatformArg(spec) != nil or
-        s.platform != nil
-      # Buildah 1.45.2 (`libimage/pull.go`) upgrades `--pull=missing` to
-      # `newer` whenever an explicit platform (`--platform`,
-      # `--build-arg TARGETPLATFORM`, or `FROM --platform=...`) is requested,
-      # refreshing a stale cached tag from the registry even if the cached
-      # image matches the requested architecture.
+      # libimage upgrades missing to newer when Buildah supplies a platform.
       let useLocalCache =
         spec.pullPolicy == podman_types.bppNever or
-        (spec.pullPolicy == podman_types.bppMissing and not explicitPlatform)
+        (spec.pullPolicy == podman_types.bppMissing and not buildSelectsPlatform and s.platform == nil)
       var resolvedDigest = ""
+      var localImageId = ""
       var skipRemoteFallback = false
       if useLocalCache:
         if not canInspectLocalStore:
@@ -368,8 +386,9 @@ proc pinPodmanBuildSectionBaseImages*(ctx: DockerInvocation,
           # may differ from the target store's cached tag.
           skipRemoteFallback = true
         elif exe != "":
-          let local = inspectLocalPodmanRepoDigests(exe, s.image)
-          let stagePlatKnown = len(stagePlatforms) == 1 and stagePlatforms[0].isKnown()
+          let requested = if len(stagePlatforms) == 1: stagePlatforms[0] else: nil
+          let stagePlatKnown = requested.isKnown()
+          let local = inspectLocalPodmanRepoDigests(exe, s.image, requested)
           let platformMatches =
             local.present and
             stagePlatKnown and
@@ -377,6 +396,7 @@ proc pinPodmanBuildSectionBaseImages*(ctx: DockerInvocation,
             local.platform == stagePlatforms[0]
           if platformMatches:
             resolvedDigest = selectLocalDigest(s.image, local.digests)
+            localImageId = local.imageId
             # With --pull=never, or --pull=missing without an explicit platform,
             # Podman builds from its local cached image when present for the
             # stage's effective platform; do not substitute a different remote tag.
@@ -397,6 +417,8 @@ proc pinPodmanBuildSectionBaseImages*(ctx: DockerInvocation,
       if resolvedDigest != "":
         s.image.digest = resolvedDigest
         spec.pinnedBaseDigests[stageDictKey(ctx.dfSections, idx)] = resolvedDigest
+        if s == rootSection:
+          spec.policyRootImage = if validConfigId(localImageId): localImageId else: s.image.asRepoDigest()
 
 proc addPodmanSbomScannerRef*(input: var PolicyInput,
                               spec: podman_types.PodmanBuildSpec) =
@@ -547,6 +569,7 @@ proc evaluatePodmanBuildPolicies*(spec: var podman_types.PodmanBuildSpec,
     evaluatePolicies(build, collect, podmanBuildRepoResolver(spec.contextArg), collectContext)
   finally:
     spec.pinnedBaseDigests = capturedSpec.pinnedBaseDigests
+    spec.policyRootImage = capturedSpec.policyRootImage
 
 proc normalizePodmanPushTargets*(route: podman_types.PodmanRoute): seq[string] =
   let rawTarget = route.destination.get(route.image)

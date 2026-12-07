@@ -915,6 +915,35 @@ proc testDec7ReviewFixes() =
   let platWinsCtx = newPodmanPolicyInvocation(platWinsSpec, "FROM alpine:3.20\n")
   assertEq($platWinsCtx.platforms, @["linux/amd64"])
 
+  let expandedCtx = newPodmanPolicyInvocation(
+    platWinsSpec, "FROM --platform=$TARGETPLATFORM alpine:3.20\n")
+  assertEq($expandedCtx.dfSections[0].platform, "linux/amd64")
+  assertEq(platWinsSpec.buildArgs["TARGETPLATFORM"], "linux/arm64")
+
+  # Podman inspect omits Variant. The offline lookup must return the inspected
+  # ID for the requested platform before its RepoDigests can be used.
+  let
+    armStub = tmpDir / "podman-arm"
+    imageId = "a".repeat(64)
+  writeFile(armStub, """#!/bin/sh
+case "$*" in
+  'image inspect alpine:3.20 --format json')
+    echo '[{"Os":"linux","Architecture":"arm","Id":"ID","RepoTags":["localhost/arm:3.20"],"RepoDigests":["alpine@sha256:DIGEST"]}]' ;;
+  'pull --quiet --policy never --platform linux/arm/v6 docker://localhost/arm:3.20')
+    echo ID ;;
+  'pull --quiet --policy never --platform linux/arm/v7 docker://localhost/arm:3.20')
+    echo OTHER ;;
+  *) exit 1 ;;
+esac
+""".replace("ID", imageId).replace("DIGEST", cachedDigest).replace("OTHER", "f".repeat(64)))
+  inclFilePermissions(armStub, {fpUserExec})
+  for (variant, expected) in [("v6", cachedDigest), ("v7", ""), ("v5", "")]:
+    var armSpec = classifyPodmanArgs(@["build", "--pull=never", "."]).spec
+    let armCtx = newPodmanPolicyInvocation(
+      armSpec, "FROM --platform=linux/arm/" & variant & " alpine:3.20\n")
+    armCtx.pinPodmanBuildSectionBaseImages(armSpec, armStub)
+    assertEq(armCtx.dfSections[0].image.digest, expected)
+
   # 7. Buildah PullPolicyNewer upgrade: explicit platform + --pull=missing must NOT
   #    accept a matching-arch cached digest without validating against the registry.
   let

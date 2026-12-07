@@ -17,6 +17,7 @@ import ".."/[
 ]
 import "../docker"/[
   dockerfile,
+  ids,
 ]
 import "./binding"
 import "./guard"
@@ -185,7 +186,8 @@ proc resolvePodmanInputs*(spec: podman_types.PodmanBuildSpec,
     discard
   if target.isNone():
     return refusedInput(psrBinaryIncompatible)
-  if spec.requestedPlatform.isSome() and spec.requestedPlatform.get() != target.get():
+  let selected = spec.selectedBuildPlatform()
+  if selected != nil and selected != parseDockerPlatform($target.get()):
     return refusedInput(psrCommandPlatformMismatch)
 
   var text: string
