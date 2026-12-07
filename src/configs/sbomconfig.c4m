@@ -17,7 +17,7 @@ tool syft {
   ~canonicalize:      func canonicalize_syft(`x) -> `x
   syft_exe_dir:       "/tmp"
   syft_installer:     "https://raw.githubusercontent.com/anchore/syft/main/install.sh"
-  syft_container:     "anchore/syft"
+  syft_container:     "docker.io/anchore/syft"
   syft_entrypoint:    "/syft"
   syft_prefer_docker: false
   syft_argv:          " -o cyclonedx-json"  # CycloneDX by default.
@@ -36,7 +36,7 @@ syft_prefer_docker: When true, container execution (using the active runtime,
                     docker or podman) is preferred over system-installed syft.
                     Defaults to `false`.
 syft_container:     The container image name to use to run syft.
-                    Defaults to 'anchore/syft' from Docker Hub.
+                    Defaults to 'docker.io/anchore/syft' from Docker Hub.
 syft_entrypoint:    The entrypoint to use inside the container.
                     Defaults to '/syft'.
 syft_exe_dir:       Where to try to install syft, if not found.

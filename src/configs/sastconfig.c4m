@@ -20,7 +20,7 @@ tool semgrep {
   semgrep_metrics:        "on"
   semgrep_other_flags:    ""
   semgrep_exe_dirs:       ["/tmp/semgrep.env/bin", "~/.local/bin"]
-  semgrep_container:      "semgrep/semgrep"
+  semgrep_container:      "docker.io/semgrep/semgrep"
   semgrep_entrypoint:     "semgrep"
   semgrep_prefer_docker:  false
   semgrep_timeout:        "300"
@@ -38,7 +38,7 @@ semgrep_prefer_docker:  When true, container execution (using the active runtime
                         docker or podman) is preferred over system-installed semgrep.
                         Defaults to `false`.
 semgrep_container:      The container image name to use to run semgrep.
-                        Defaults to 'semgrep/semgrep' from Docker Hub.
+                        Defaults to 'docker.io/semgrep/semgrep' from Docker Hub.
 semgrep_entrypoint:     The entrypoint to use to run semgrep.
                         Defaults to 'semgrep'.
 semgrep_exe_dirs:       In addition to $PATH, where to search for semgrep.

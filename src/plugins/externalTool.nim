@@ -54,6 +54,20 @@ proc withDeadline*(cmd: string, seconds: int, timeout = timeoutExe()): string =
   ## commands may start with variable assignments (semgrep's `PATH=`).
   timeout & " -s TERM " & $seconds & " /bin/sh -c " & quoteShell(cmd)
 
+proc prepareToolCommand*(exe, argv: string, deadline = 0, timeout = ""): tuple[
+    cmd: string,
+    usesPodman: bool,
+  ] =
+  ## Build a tool shell command and detect Podman before `withDeadline` wraps
+  ## and re-escapes the command for `/bin/sh -c`.
+  let rawCmd = exe & " " & argv.strip()
+  result.usesPodman = commandUsesPodman(rawCmd)
+  if deadline > 0:
+    let resolvedTimeout = if timeout != "": timeout else: timeoutExe()
+    result.cmd = rawCmd.withDeadline(deadline, resolvedTimeout)
+  else:
+    result.cmd = rawCmd
+
 proc runTool*(tool: string, path: string, force = false, record = true,
               deadline = 0): ChalkDict =
   ## `force` runs `tool` even if it already ran on `path`; without `record`
@@ -88,13 +102,11 @@ proc runTool*(tool: string, path: string, force = false, record = true,
     return
 
   let argv = ensureRunCallback[string](attrGet[CallbackObj](base & ".get_command_args"), args)
-  var cmd = exe & " " & argv.strip()
-  if deadline > 0:
-    cmd = cmd.withDeadline(deadline, timeout)
-  trace(cmd)
+  let prepared = prepareToolCommand(exe, argv, deadline, timeout)
+  trace(prepared.cmd)
   var outs: seq[Box]
-  withPodmanSanitizedEnv(commandUsesPodman(cmd)):
-    outs = unpack[seq[Box]](c4mSystem(@[pack(cmd)]).get())
+  withPodmanSanitizedEnv(prepared.usesPodman):
+    outs = unpack[seq[Box]](c4mSystem(@[pack(prepared.cmd)]).get())
 
   let d = ensureRunCallback[ChalkDict](attrGet[CallbackObj](base & ".produce_keys"), outs)
   if len(d) == 0:

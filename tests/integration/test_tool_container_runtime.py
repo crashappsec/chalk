@@ -316,6 +316,17 @@ class ToolContainerRuntimeTests(unittest.TestCase):
             entrypoints,
             f"trufflehog did not run via podman: {calls}\n{combined}",
         )
+        run_args = [arg for argv in calls if argv and argv[0] == "run" for arg in argv]
+        for qualified in (
+            "docker.io/anchore/syft",
+            "docker.io/semgrep/semgrep",
+            "docker.io/trufflesecurity/trufflehog",
+        ):
+            self.assertIn(
+                qualified,
+                run_args,
+                f"expected fully qualified default image {qualified}, got {calls}\n{combined}",
+            )
 
         self.assertIn(
             f"find_syft: using container runtime for running syft: {stub_podman}",
@@ -664,6 +675,71 @@ class ToolContainerRuntimeTests(unittest.TestCase):
             f"find_syft: using container runtime for running syft: {stub_podman}",
             combined,
         )
+
+    def test_scanner_container_overrides_are_preserved(self):
+        podman_dir = self.root / "podman_overrides"
+        podman_dir.mkdir()
+        write_stub(podman_dir, "podman")
+        podman_calls = self.root / "podman_override_calls.jsonl"
+
+        self.load_config("""
+            run_sbom_tools = true
+            run_sast_tools = true
+            run_secret_scanner_tools = true
+            tool.syft.syft_prefer_docker = true
+            tool.syft.syft_installer = ""
+            tool.syft.syft_container = "ghcr.io/example/custom-syft:1"
+            tool.semgrep.semgrep_prefer_docker = true
+            tool.semgrep.semgrep_container = "ghcr.io/example/custom-semgrep:1"
+            tool.trufflehog.trufflehog_prefer_docker = true
+            tool.trufflehog.trufflehog_installer = ""
+            tool.trufflehog.trufflehog_container = "ghcr.io/example/custom-trufflehog:1"
+            mark_template.mark_default.key.SBOM.use = true
+            mark_template.mark_default.key.SAST.use = true
+            mark_template.mark_default.key.SECRET_SCANNER.use = true
+            """)
+
+        sample = self.root / "sample.sh"
+        sample.write_text("#!/bin/sh\necho hello\n", encoding="utf-8")
+        sample.chmod(0o755)
+
+        env = {
+            "HOME": str(self.home),
+            "PATH": f"{podman_dir}{os.pathsep}{self.sysbin}",
+            "TMPDIR": str(self.root),
+            "PODMAN_CALLS": str(podman_calls),
+            "STUB_GO_ARCH": host_go_arch(),
+        }
+        proc = subprocess.run(
+            [
+                str(self.chalk),
+                "--no-color",
+                "--no-use-external-config",
+                "--log-level=trace",
+                "insert",
+                str(sample),
+            ],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        combined = proc.stdout + "\n" + proc.stderr
+        self.assertEqual(proc.returncode, 0, combined)
+
+        calls = read_calls(podman_calls)
+        run_args = [arg for argv in calls if argv and argv[0] == "run" for arg in argv]
+        for override in (
+            "ghcr.io/example/custom-syft:1",
+            "ghcr.io/example/custom-semgrep:1",
+            "ghcr.io/example/custom-trufflehog:1",
+        ):
+            self.assertIn(
+                override,
+                run_args,
+                f"expected profile override {override} preserved, got {calls}\n{combined}",
+            )
 
 
 if __name__ == "__main__":
