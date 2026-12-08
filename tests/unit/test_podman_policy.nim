@@ -3,6 +3,7 @@ import ../../src/chalkjson
 import ../../src/types
 import ../../src/docker/[dockerfile, ids, policy_subjects]
 import ../../src/policy/[api, engine, summary]
+import ../../src/policy/rules/golden_images
 import ../../src/podman/[binding, chalk_platform, cmdline, exec as podman_exec, notice, policy, report, types as podman_types]
 
 proc linkInsertCommand(path: seq[string])
@@ -711,14 +712,17 @@ proc testBuildahParityFixes() =
 
   # 4. Podman default authfile resolution order:
   #    --authfile > REGISTRY_AUTH_FILE > $XDG_RUNTIME_DIR/containers/auth.json >
-  #    ${XDG_CONFIG_HOME:-$HOME/.config}/containers/auth.json (never ~/.docker/config.json).
+  #    ${XDG_CONFIG_HOME:-$HOME/.config}/containers/auth.json > ~/.docker/config.json.
   let
     prevRegAuth  = getEnv("REGISTRY_AUTH_FILE")
     prevRuntime  = getEnv("XDG_RUNTIME_DIR")
     prevCfgHome  = getEnv("XDG_CONFIG_HOME")
     prevHome     = getEnv("HOME")
+    prevDockerCf = getEnv("DOCKER_CONFIG")
     tmpDir       = createTempDir("chalk-podman-auth-", "")
+  delEnv("DOCKER_CONFIG")
   defer:
+    if prevDockerCf != "": putEnv("DOCKER_CONFIG", prevDockerCf)
     if prevRegAuth == "": delEnv("REGISTRY_AUTH_FILE") else: putEnv("REGISTRY_AUTH_FILE", prevRegAuth)
     if prevRuntime == "": delEnv("XDG_RUNTIME_DIR") else: putEnv("XDG_RUNTIME_DIR", prevRuntime)
     if prevCfgHome == "": delEnv("XDG_CONFIG_HOME") else: putEnv("XDG_CONFIG_HOME", prevCfgHome)
@@ -753,13 +757,15 @@ proc testBuildahParityFixes() =
   assertEq(resolvePodmanAuthFiles(explicitAuth), @[explicitAuth])
   assertEq(resolvePodmanAuthFiles(""), @[envAuth])
   delEnv("REGISTRY_AUTH_FILE")
-  assertEq(resolvePodmanAuthFiles(""), @[runtimeAuth, cfgHomeAuth])
+  assertEq(resolvePodmanAuthFiles(""), @[runtimeAuth, cfgHomeAuth, dockerAuth])
   assertEq(resolvePodmanAuthFile(""), runtimeAuth)
   removeFile(runtimeAuth)
-  assertEq(resolvePodmanAuthFiles(""), @[cfgHomeAuth])
+  assertEq(resolvePodmanAuthFiles(""), @[cfgHomeAuth, dockerAuth])
   delEnv("XDG_CONFIG_HOME")
-  assertEq(resolvePodmanAuthFiles(""), @[homeCfgAuth])
+  assertEq(resolvePodmanAuthFiles(""), @[homeCfgAuth, dockerAuth])
   removeFile(homeCfgAuth)
+  assertEq(resolvePodmanAuthFiles(""), @[dockerAuth])
+  removeFile(dockerAuth)
   assertEq(resolvePodmanAuthFiles(""), newSeq[string]())
   assertEq(resolvePodmanAuthFile(""), "")
 
@@ -985,6 +991,159 @@ esac
   argMissingCtx.pinPodmanBuildSectionBaseImages(argMissingSpec, local127Stub)
   assertEq(argMissingCtx.dfSections[0].image.digest, "")
 
+proc testPr825ReviewFollowups() =
+  # 1. Unknown leading global flags stay quiet without policy; under policy the
+  #    build or push behind them routes to policy.on_error.
+  doAssert classifyPodmanArgs(@["--context", "default", "build", "."]).skip.isNone()
+  for (args, op, flag) in [
+    (@["--context", "default", "build", "."], poBuild, "--context"),
+    (@["--network-backend=netavark", "--log-level=debug", "build", "."], poBuild,
+     "--network-backend"),
+    (@["--log-level=debug", "--unknown-bool", "image", "push", "x"], poPush, "--unknown-bool"),
+    (@["image", "--unknown-bool", "build", "."], poBuild, "--unknown-bool"),
+    (@["-H", "tcp://remote", "buildx", "build", "."], poBuild, "-H"),
+  ]:
+    let route = classifyPodmanArgs(args, stepOverUnknownGlobals = true)
+    doAssert route.kind == prPassThrough and route.skip.isSome(), $args
+    assertEq(route.skip.get().operation, op)
+    assertEq(route.skip.get().reason.kind, psrUnsupportedFlag)
+    assertEq(string(route.skip.get().reason.flag.get()), flag)
+    # Arity is unknown, so the inner command is not parsed for real subjects.
+    doAssert classifyPodmanPolicySubcommand(args).route.isNone(), $args
+  for args in [
+    @["--unknown-bool", "run", "--name", "build", "alpine"],
+    @["--unknown", "value", "ps"],
+    @["--unknown", "value", "other", "build", "."],
+    @["--context", "default", "build", "--help"],
+  ]:
+    doAssert classifyPodmanArgs(args, stepOverUnknownGlobals = true).skip.isNone(), $args
+
+  # 2. ENV and COPY may use the base image's environment; image selection may not.
+  putEnv("CHALK_PR825_HOST", "/host")
+  defer: delEnv("CHALK_PR825_HOST")
+  for text in [
+    "FROM python:3.12\nENV PATH=/opt/venv/bin:$PATH\nCMD [\"app\"]\n",
+    "FROM python:3.12\nENV PATH /opt/venv/bin:$PATH\nENV PATH=/a:$PATH B=${HOME:-/root}\n" &
+      "COPY . $HOME/app\nCMD [\"app\"]\n",
+  ]:
+    let parsed = getFinalExecConfig(text)
+    assertEq(parsed.errors, newSeq[string]())
+    doAssert parsed.config.isSome()
+  # Malformed substitutions are still rejected inside ENV.
+  doAssert getFinalExecConfig(
+    "FROM scratch\nENV TOKEN=${secret-value\nCMD [\"/ok\"]\n").errors.len > 0
+  let knownCtx = newPodmanPolicyInvocation(
+    classifyPodmanArgs(@["build", "."]).spec,
+    "FROM python:3.12\nENV SRC=evil/img:1\nCOPY --from=$SRC /x /x\n")
+  assertEq(knownCtx.buildSubjects().repos(), @["from:python", "copy_from:evil/img"])
+
+  # 3. An unset bare --build-arg drops an earlier value (ARG default applies).
+  delEnv("CHALK_PR825_BASE")
+  let unsetArg = classifyPodmanArgs(@[
+    "build", "--build-arg", "CHALK_PR825_BASE=approved/img:1",
+    "--build-arg", "CHALK_PR825_BASE", ".",
+  ])
+  doAssert unsetArg.kind == prInstrument
+  doAssert "CHALK_PR825_BASE" notin unsetArg.spec.buildArgs
+  let unsetCtx = newPodmanPolicyInvocation(unsetArg.spec,
+    "ARG CHALK_PR825_BASE=evil/img:1\nFROM $CHALK_PR825_BASE\n")
+  assertEq(unsetCtx.buildSubjects().repos(), @["from:evil/img"])
+  putEnv("CHALK_PR825_BASE", "env/img:2")
+  defer: delEnv("CHALK_PR825_BASE")
+  let envArg = classifyPodmanArgs(@[
+    "build", "--build-arg", "CHALK_PR825_BASE=approved/img:1",
+    "--build-arg", "CHALK_PR825_BASE", ".",
+  ])
+  assertEq(envArg.spec.buildArgs["CHALK_PR825_BASE"], "env/img:2")
+
+  # 4. Every same-repository RepoDigest reaches the FROM subject, so a digest
+  #    rule may name either the manifest list or the platform manifest.
+  let
+    tmpDir     = createTempDir("chalk-podman-pr825-", "")
+    multiStub  = tmpDir / "podman-multi"
+    otherDig   = "3".repeat(64)
+    instDig    = "2".repeat(64)
+    listDig    = "1".repeat(64)
+  defer: removeDir(tmpDir)
+  writeFile(multiStub,
+    "#!/bin/sh\nprintf '[{\"Os\":\"linux\",\"Architecture\":\"amd64\",\"RepoDigests\":[" &
+    "\"docker.io/other/img@sha256:" & otherDig & "\"," &
+    "\"docker.io/library/alpine@sha256:" & instDig & "\"," &
+    "\"docker.io/library/alpine@sha256:" & listDig & "\"]}]\\n'\n")
+  inclFilePermissions(multiStub, {fpUserExec})
+  var multiSpec = classifyPodmanArgs(@["build", "--platform", "linux/amd64", "--pull=never", "."]).spec
+  let multiCtx = newPodmanPolicyInvocation(multiSpec, "FROM alpine:3.20\n",
+                                           target = some(cpLinuxAmd64))
+  multiCtx.pinPodmanBuildSectionBaseImages(multiSpec, multiStub)
+  assertEq(multiCtx.dfSections[0].image.digest, instDig)
+  assertEq(multiCtx.dfSections[0].altDigests, @[listDig])
+  let subject = multiCtx.buildSubjects().subjects[0]
+  assertEq(subject.digests, @[instDig, listDig])
+  for approved in [instDig, listDig]:
+    let allowed: seq[AllowedImage] = @[(kind: "digest", value: "sha256:" & approved)]
+    assertEq(subject.image.checkImage(subject.digests, allowed).result, mrAllowed)
+
+  # 5. Podman falls back to Docker's config after its own auth files.
+  let
+    prevHome   = getEnv("HOME")
+    prevDocker = getEnv("DOCKER_CONFIG")
+    prevXdg    = getEnv("XDG_CONFIG_HOME")
+    prevRun    = getEnv("XDG_RUNTIME_DIR")
+    prevReg    = getEnv("REGISTRY_AUTH_FILE")
+    homeDir    = tmpDir / "home"
+    dockerAuth = homeDir / ".docker" / "config.json"
+    legacyAuth = homeDir / ".dockercfg"
+    altDocker  = tmpDir / "docker-alt"
+  defer:
+    for (name, value) in [("HOME", prevHome), ("DOCKER_CONFIG", prevDocker),
+                          ("XDG_CONFIG_HOME", prevXdg), ("XDG_RUNTIME_DIR", prevRun),
+                          ("REGISTRY_AUTH_FILE", prevReg)]:
+      if value == "": delEnv(name) else: putEnv(name, value)
+  createDir(homeDir / ".docker")
+  createDir(altDocker)
+  writeFile(dockerAuth, """{"auths":{"reg.example":{"auth":"ZG9ja2Vy"}}}""")
+  writeFile(legacyAuth, """{"reg.example":{"auth":"bGVnYWN5"}}""")
+  writeFile(altDocker / "config.json", """{"auths":{"reg.example":{"auth":"YWx0"}}}""")
+  for name in ["DOCKER_CONFIG", "XDG_CONFIG_HOME", "REGISTRY_AUTH_FILE"]:
+    delEnv(name)
+  putEnv("XDG_RUNTIME_DIR", tmpDir / "no-runtime")
+  putEnv("HOME", homeDir)
+  assertEq(resolvePodmanAuthFiles(""), @[dockerAuth, legacyAuth])
+  putEnv("DOCKER_CONFIG", altDocker)
+  assertEq(resolvePodmanAuthFiles(""), @[altDocker / "config.json", legacyAuth])
+  assertEq(resolvePodmanAuthFiles(tmpDir / "explicit.json"), @[tmpDir / "explicit.json"])
+
+  # 6. --squash and --squash-all (without --layers) turn layers off.
+  let prevLayers = getEnv("BUILDAH_LAYERS")
+  delEnv("BUILDAH_LAYERS")
+  defer:
+    if prevLayers != "": putEnv("BUILDAH_LAYERS", prevLayers)
+  for (args, layers) in [
+    (@["build", "--squash", "."], false),
+    (@["build", "--squash", "--layers", "."], false),
+    (@["build", "--squash-all", "."], false),
+    (@["build", "--squash-all", "--layers", "."], true),
+    (@["build", "--squash=false", "."], true),
+    (@["build", "."], true),
+  ]:
+    assertEq(classifyPodmanArgs(args).spec.effectivePodmanLayers(), layers)
+  # Podman's useLayers() only treats "false" and "0" as off, unlike pflag.
+  putEnv("BUILDAH_LAYERS", "f")
+  doAssert classifyPodmanArgs(@["build", "."]).spec.effectivePodmanLayers()
+  delEnv("BUILDAH_LAYERS")
+
+  # 7. Buildah clones github.com/ contexts even when a local path matches.
+  let ghContext = classifyPodmanArgs(@["build", "github.com/acme/app"])
+  doAssert ghContext.skip.isSome()
+  assertEq(ghContext.skip.get().reason.kind, psrNonLocalContext)
+  doAssert classifyPodmanPolicySubcommand(
+    @["build", "-f", "github.com/acme/app/Containerfile"]).route.isNone()
+
+  # 8. --module may switch Podman to a remote engine or another store.
+  let moduleSub = classifyPodmanPolicySubcommand(@["--module", "remote.conf", "build", "."])
+  doAssert moduleSub.route.isSome() and not moduleSub.canLocalPushScan
+
+testPr825ReviewFollowups()
 testCmdlinePolicyFieldsAndRedaction()
 testItem1RefusedMetadataAndOnError()
 testSharedSubjectExtractionAndStageReachability()

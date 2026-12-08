@@ -133,7 +133,9 @@ proc subjectRef(f: PolicyFinding): string =
     return mdCode(f.imageRef())
   if f.subject == "":
     return "-"
-  result = mdCode(withoutQuery(f.subject))
+  # Only URLs carry credentials; `#` and `?` are legal in file paths.
+  let subject = if "://" in f.subject: withoutQuery(f.subject) else: f.subject
+  result = mdCode(subject)
   if f.location != "":
     result &= " " & mdText(f.location)
 

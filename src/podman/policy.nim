@@ -182,12 +182,13 @@ proc effectivePodmanLayers*(spec: podman_types.PodmanBuildSpec): bool =
   return true
 
 proc resolvePodmanAuthFiles*(authFile = ""): seq[string] =
-  ## Resolve Podman's registry auth files following containers/image search
-  ## precedence: explicit `--authfile` or `REGISTRY_AUTH_FILE` are exclusive;
-  ## otherwise search `$XDG_RUNTIME_DIR/containers/auth.json` (or
-  ## `/run/containers/<uid>/auth.json` when `XDG_RUNTIME_DIR` is unset on POSIX)
-  ## followed by `${XDG_CONFIG_HOME:-$HOME/.config}/containers/auth.json`.
-  ## Does not fall back to Docker daemon or `~/.docker/config.json`.
+  ## Resolve Podman's registry auth files in containers/image search order:
+  ## explicit `--authfile` or `REGISTRY_AUTH_FILE` are exclusive; otherwise
+  ## `$XDG_RUNTIME_DIR/containers/auth.json` (or
+  ## `/run/containers/<uid>/auth.json` when `XDG_RUNTIME_DIR` is unset on
+  ## POSIX), `${XDG_CONFIG_HOME:-$HOME/.config}/containers/auth.json`,
+  ## `${DOCKER_CONFIG:-$HOME/.docker}/config.json`, then `$HOME/.dockercfg`.
+  ## https://github.com/containers/container-libs/blob/image/v5.42.1/image/pkg/docker/config/config.go#L143-L172
   if authFile != "":
     return @[authFile]
   let envAuth = getEnv("REGISTRY_AUTH_FILE")
@@ -213,6 +214,19 @@ proc resolvePodmanAuthFiles*(authFile = ""): seq[string] =
     let configAuth = configBase / "containers" / "auth.json"
     if fileExists(configAuth) and configAuth notin result:
       result.add(configAuth)
+  let
+    home         = getEnv("HOME")
+    dockerConfig = getEnv("DOCKER_CONFIG")
+  var dockerFiles: seq[string]
+  if dockerConfig != "":
+    dockerFiles.add(dockerConfig / "config.json")
+  elif home != "":
+    dockerFiles.add(home / ".docker" / "config.json")
+  if home != "":
+    dockerFiles.add(home / ".dockercfg")
+  for path in dockerFiles:
+    if fileExists(path) and path notin result:
+      result.add(path)
 
 proc resolvePodmanAuthFile*(authFile = ""): string =
   let files = resolvePodmanAuthFiles(authFile)
@@ -282,16 +296,30 @@ proc setRequiredPolicyBindings(spec: var podman_types.PodmanBuildSpec, ctx: Dock
     let allowed = policies[evaluated.id]
     for idx, reference in resolvedBases:
       let image = ctx.dfSections[idx].foundImage
-      let digest = ctx.dfSections[idx].image.digest
+      let digests = @[ctx.dfSections[idx].image.digest] & ctx.dfSections[idx].altDigests
       try:
         # A matching glob approves the original name independently of its digest.
         if image.checkImage(@[], allowed).result == mrAllowed or
-            image.checkImage(@[digest], allowed).result != mrAllowed:
+            image.checkImage(digests, allowed).result != mrAllowed:
           continue
       except CatchableError:
         # If a matcher failed, retain the evaluated identity.
         discard
       spec.requiredPolicyBases[idx] = reference
+
+var policyCancellation = none(podman_types.ChildResult)
+
+proc podmanPolicyCancellation*(): Option[podman_types.ChildResult] =
+  ## A Podman child of the last build policy evaluation was interrupted
+  ## (Ctrl-C/SIGTERM), so the build must not be launched.
+  return policyCancellation
+
+proc noteCancellation(child: podman_types.ChildResult): bool =
+  if child.isCancellation():
+    if policyCancellation.isNone():
+      policyCancellation = some(child)
+    return true
+  return false
 
 proc localImagePlatform(exe: string, info: JsonNode,
                         requested: DockerPlatform): DockerPlatform =
@@ -323,7 +351,7 @@ proc localImagePlatform(exe: string, info: JsonNode,
       if proof.child.kind == podman_types.ceExited and proof.child.exitCode == 0 and
           proof.stdout.strip() == imageId:
         return platform
-      if proof.child.isCancellation():
+      if noteCancellation(proof.child):
         break
   return nil
 
@@ -337,7 +365,8 @@ proc inspectLocalPodmanRepoDigests(exe: string, image: DockerImage,
   if exe == "":
     return (false, "", @[], nil)
   let inspected = runCaptured(exe, @["image", "inspect", image.asRepoRef(), "--format", "json"])
-  if inspected.child.kind != podman_types.ceExited or inspected.child.exitCode != 0:
+  if noteCancellation(inspected.child) or
+      inspected.child.kind != podman_types.ceExited or inspected.child.exitCode != 0:
     return (false, "", @[], nil)
   try:
     let arr = parseJson(inspected.stdout)
@@ -354,20 +383,29 @@ proc inspectLocalPodmanRepoDigests(exe: string, image: DockerImage,
   except CatchableError:
     return (false, "", @[], nil)
 
-proc selectLocalDigest(image: DockerImage, localDigests: seq[DockerImage]): string =
+proc selectLocalDigests(image: DockerImage, localDigests: seq[DockerImage]): seq[string] =
+  ## Every RepoDigest of the best-matching repository. An image pulled through
+  ## a manifest list lists both the list and the platform manifest digests, and
+  ## a golden_images digest rule may name either.
   var sameRepo, sameRegistry, other: seq[DockerImage]
+  let repo = image.canonicalRepository()
   for remote in localDigests:
     if remote.digest == "":
       continue
-    if remote.repo == image.repo:
+    if remote.canonicalRepository() == repo:
       sameRepo.add(remote)
     elif remote.registry == image.registry:
       sameRegistry.add(remote)
     else:
       other.add(remote)
-  for remote in sameRepo & sameRegistry & other:
-    return remote.digest
-  return ""
+  for bucket in [sameRepo, sameRegistry, other]:
+    if len(bucket) == 0:
+      continue
+    let chosen = bucket[0].canonicalRepository()
+    for remote in bucket:
+      if remote.canonicalRepository() == chosen and remote.digest notin result:
+        result.add(remote.digest)
+    return
 
 proc pinPodmanBuildSectionBaseImages*(ctx: DockerInvocation,
                                      spec: var podman_types.PodmanBuildSpec,
@@ -388,6 +426,8 @@ proc pinPodmanBuildSectionBaseImages*(ctx: DockerInvocation,
                            spec.selectedBuildPlatform() != nil
   withRegistryAccess(newAuthFilesRegistryAccess(resolvePodmanAuthFiles(spec.authfile))):
     for idx, s in ctx.dfSections:
+      if policyCancellation.isSome():
+        break
       if s notin builtSections:
         continue
       let base = ctx.getBaseDockerSection(s)
@@ -401,10 +441,12 @@ proc pinPodmanBuildSectionBaseImages*(ctx: DockerInvocation,
         continue
       let stagePlatforms = s.platformsOrDefault(ctx.platforms)
       # libimage upgrades missing to newer when Buildah supplies a platform.
+      # https://github.com/containers/buildah/blob/v1.45.2/vendor/go.podman.io/common/libimage/pull.go#L504-L515
       let useLocalCache =
         spec.pullPolicy == podman_types.bppNever or
         (spec.pullPolicy == podman_types.bppMissing and not buildSelectsPlatform and s.platform == nil)
       var resolvedDigest = ""
+      var altDigests: seq[string]
       var localImageId = ""
       var skipRemoteFallback = false
       if useLocalCache:
@@ -419,13 +461,18 @@ proc pinPodmanBuildSectionBaseImages*(ctx: DockerInvocation,
           let requested = if len(stagePlatforms) == 1: stagePlatforms[0] else: nil
           let stagePlatKnown = requested.isKnown()
           let local = inspectLocalPodmanRepoDigests(exe, s.image, requested)
+          if policyCancellation.isSome():
+            break
           let platformMatches =
             local.present and
             stagePlatKnown and
             local.platform.isKnown() and
             local.platform == stagePlatforms[0]
           if platformMatches:
-            resolvedDigest = selectLocalDigest(s.image, local.digests)
+            let digests = selectLocalDigests(s.image, local.digests)
+            if len(digests) > 0:
+              resolvedDigest = digests[0]
+              altDigests = digests[1 .. ^1]
             localImageId = local.imageId
             # With --pull=never, or --pull=missing without an explicit platform,
             # Podman builds from its local cached image when present for the
@@ -446,6 +493,7 @@ proc pinPodmanBuildSectionBaseImages*(ctx: DockerInvocation,
                 getCurrentExceptionMsg())
       if resolvedDigest != "":
         s.image.digest = resolvedDigest
+        s.altDigests = altDigests
         spec.pinnedBaseDigests[stageDictKey(ctx.dfSections, idx)] = resolvedDigest
         result[idx] = if validConfigId(localImageId): localImageId else: s.image.asRepoDigest()
         if s == rootSection:
@@ -553,6 +601,7 @@ proc evaluatePodmanBuildPolicies*(spec: var podman_types.PodmanBuildSpec,
                                   canInspectLocalStore = true) =
   if not podmanPolicyEnabled():
     return
+  policyCancellation = none(podman_types.ChildResult)
   let allStages = not spec.skipUnusedStages.get(true)
   var
     resolvedContextDir = spec.resolvedContext

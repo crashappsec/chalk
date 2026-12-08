@@ -103,6 +103,8 @@ proc buildSubjects*(ctx: DockerInvocation, allStages = false): PolicyInput =
       continue
     var digests: seq[string]
     digests.addDigest(section.image.digest)
+    for digest in section.altDigests:
+      digests.addDigest(digest)
     digests.addDigest(original.digest)
     result.subjects.add(PolicySubject(image: original, raw: $original, digests: digests,
                                       stage: section.alias, source: "from"))

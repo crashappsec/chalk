@@ -307,6 +307,9 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
   # passthrough exit (FROM scratch, podman.wrap_entrypoint = false,
   # virtual_chalk, cross-platform builds, unrecognized build/push flags,
   # command aliases, and supported leading global flags).
+  if route.kind == prPassThrough and route.skip.isNone() and
+      podmanPolicyEnabled():
+    route = classifyPodmanArgs(args, stepOverUnknownGlobals = true)
   var
     collectionInitialized = false
     policyQuiet           = (if route.kind == prInstrument: route.spec.quietOutput else: false)
@@ -315,7 +318,8 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
     proc evaluateParsedBuildPolicy(spec: var podman_types.PodmanBuildSpec,
                                    reportArgs: seq[string],
                                    confidentialArgs: seq[podman_types.PodmanConfidentialArg],
-                                   canInspectLocalStore = true) =
+                                   canInspectLocalStore = true): Option[int] =
+      ## Returns the exit code when a Podman child was interrupted.
       setFullCommandName("build")
       setArgs(reportArgs)
       forceReportKeys(["_OP_ARTIFACT_TYPE", "PODMAN_IMAGE_ID"])
@@ -328,14 +332,21 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
         collectionInitialized = true
       except CatchableError:
         initErr = "could not initialize build collection: " & getCurrentExceptionMsg()
+      template stopIfCancelled() =
+        let cancelled = podmanPolicyCancellation()
+        if cancelled.isSome():
+          return some(cancellationExit(cancelled.get()))
       try:
         evaluatePodmanBuildPolicies(spec, spec.requestedPlatform, exe, initErr = initErr,
                                     canInspectLocalStore = canInspectLocalStore)
+        stopIfCancelled()
         nativeArgs = nativePolicyBuildArgs(args, spec)
       except PolicyViolation as e:
+        stopIfCancelled()
         podmanPolicyBlocked(reportArgs, confidentialArgs,
                             spec.quietOutput, e.msg)
       except CatchableError as e:
+        stopIfCancelled()
         try:
           evaluateFailedPodmanPolicies(
             "build",
@@ -348,7 +359,10 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
                               spec.quietOutput, pe.msg)
 
     if route.kind == prInstrument:
-      evaluateParsedBuildPolicy(route.spec, route.reportArgs, route.confidentialArgs)
+      let cancelled = evaluateParsedBuildPolicy(route.spec, route.reportArgs,
+                                                route.confidentialArgs)
+      if cancelled.isSome():
+        return cancelled.get()
     elif route.kind == prPassThrough and route.skip.isSome():
       let skip = route.skip.get()
       if skip.operation in {poBuild, poPush}:
@@ -358,8 +372,11 @@ proc runPodmanCommand*(exe: string, args: seq[string], chalkPath: string): int =
           let mergedConf = route.confidentialArgs & inner.confidentialArgs
           policyConfidential = mergedConf
           policyQuiet = inner.spec.quietOutput
-          evaluateParsedBuildPolicy(inner.spec, route.reportArgs, mergedConf,
-                                    canInspectLocalStore = sub.canLocalPushScan)
+          let cancelled = evaluateParsedBuildPolicy(
+            inner.spec, route.reportArgs, mergedConf,
+            canInspectLocalStore = sub.canLocalPushScan)
+          if cancelled.isSome():
+            return cancelled.get()
         elif sub.route.isSome() and sub.route.get().kind == prPush:
           let inner = sub.route.get()
           let mergedConf = route.confidentialArgs & inner.confidentialArgs

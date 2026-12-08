@@ -412,12 +412,20 @@ proc evalOneVarSub(ctx:    DockerParse,
   var
     found = false
     val   = ""
+    key   = ""
   if sub.name in ctx.envs:
-    found = true
-    val   = ctx.envs[sub.name]
+    key = sub.name
   elif name in ctx.envs:
+    key = name
+  if key != "":
     found = true
-    val   = ctx.envs[name]
+    val   = ctx.envs[key]
+    if key in ctx.baseDependentEnvs:
+      if ctx.baseEnvScope:
+        ctx.sawBaseEnv = true
+      else:
+        errors.add("Variable '" & key &
+                   "' depends on the base image environment.")
   elif sub.name in ctx.args:
     found = true
     val   = ctx.args[sub.name]
@@ -434,9 +442,15 @@ proc evalOneVarSub(ctx:    DockerParse,
       return ctx.evalSubstitutions(sub.default.get(), errors)
     return ctx.nestedSubstitution(val, errors)
 
+  # Undeclared in the Containerfile, so the base image may set it. The host
+  # environment is deliberately not consulted: it would shadow --build-arg
+  # values and does not reach the build. A malformed `${` stays an error.
+  let fromBaseEnv = ctx.baseEnvScope and sub.error == ""
+  if fromBaseEnv:
+    ctx.sawBaseEnv = true
   if sub.minus:
     return ctx.evalSubstitutions(sub.default.get(), errors)
-  if sub.plus:
+  if sub.plus or fromBaseEnv:
     return ""
 
   errors.add("Variable '" & name & "' was not set; using the empty string.")
@@ -455,19 +469,41 @@ proc parseArg(ctx: DockerParse, t: DockerCommand) =
 
     ctx.args[name] = val
 
+template inBaseEnvScope(ctx: DockerParse, body: untyped) =
+  ## Evaluates `body` where variables may come from the base image; sets
+  ## `ctx.sawBaseEnv` when one was used.
+  ctx.baseEnvScope = true
+  ctx.sawBaseEnv   = false
+  try:
+    body
+  finally:
+    ctx.baseEnvScope = false
+
+proc evalEnvValue(ctx:    DockerParse,
+                  toks:   seq[LineToken],
+                  errors: var seq[string]): string =
+  ctx.inBaseEnvScope:
+    result = ctx.evalSubstitutions(toks, errors)
+
 proc parseEnvNoEq(ctx: DockerParse, toks: seq[LineToken]): seq[string] =
   if toks[0].kind != ltWord or len(toks[0].varSubs) != 0:
     return @["Expected a single non-quoted word w/o $ subs on the LHS"]
 
   var errs: seq[string] = @[]
 
-  ctx.envs[toks[0].contents[0]] = ctx.evalSubstitutions(toks[2 .. ^1], errs)
+  let key = toks[0].contents[0]
+  ctx.envs[key] = ctx.evalEnvValue(toks[2 .. ^1], errs)
+  if ctx.sawBaseEnv:
+    ctx.baseDependentEnvs.incl(key)
+  else:
+    ctx.baseDependentEnvs.excl(key)
 
   return errs
 
 proc parseEnvWithEq(ctx: DockerParse, toks: seq[LineToken]): seq[string] =
   var
     toApply: Table[string, string]
+    unknown: HashSet[string]
     errs:    seq[string] = @[]
     i:       int         = 0
     n:       int
@@ -483,11 +519,13 @@ proc parseEnvWithEq(ctx: DockerParse, toks: seq[LineToken]): seq[string] =
       errs.add("Expected '=' after " & toks[i].contents)
       return
     i = i + 1
-    rhs = ""
 
+    let start = i
     while i < len(toks) and toks[i].kind != ltSpace:
-      rhs &= ctx.evalSubstitutions(toks[i], errs)
       i = i + 1
+    rhs = ctx.evalEnvValue(toks[start ..< i], errs)
+    if ctx.sawBaseEnv:
+      unknown.incl(toks[n].contents[0])
 
     toApply[toks[n].contents[0]] = rhs
     toks.skipWhiteSpace(i)
@@ -495,6 +533,10 @@ proc parseEnvWithEq(ctx: DockerParse, toks: seq[LineToken]): seq[string] =
 
   for k, v in toApply:
     ctx.envs[k] = v
+    if k in unknown:
+      ctx.baseDependentEnvs.incl(k)
+    else:
+      ctx.baseDependentEnvs.excl(k)
 
   return errs
 
@@ -532,13 +574,16 @@ proc parseAddOrCopy[T: InfoBase](ctx: DockerParse, t: DockerCommand): T =
     result.error = "No arguments given"
     return
 
-  while i != len(toks):
-    if toks[i].kind == ltOther:
-      result.error = "Unknown token in argument"
-      return
-    args.add(ctx.evalSubstitutions(toks[i], errs))
-    i += 1
-    skipWhiteSpace(toks, i)
+  # Paths may use the base image's environment (`COPY . $HOME/app`); they
+  # never select an image, so an unknown value is not an error.
+  ctx.inBaseEnvScope:
+    while i != len(toks):
+      if toks[i].kind == ltOther:
+        result.error = "Unknown token in argument"
+        return
+      args.add(ctx.evalSubstitutions(toks[i], errs))
+      i += 1
+      skipWhiteSpace(toks, i)
 
   result.rawDst = args[^1]
   result.rawSrc = args[0 ..< ^1]

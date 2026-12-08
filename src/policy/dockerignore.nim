@@ -34,7 +34,7 @@ proc dockerignorePath*(dir: string, dockerfilePath = "",
   ## For Podman/Buildah (`preferContainerignore = true`):
   ##   `<Containerfile>.dockerignore`, else `<Containerfile>.containerignore`,
   ##   else `<dir>/.containerignore`, else `<dir>/.dockerignore`.
-  ##   (Matches Buildah 1.45.2 `pkg/parse/parse.go`.)
+  ##   https://github.com/containers/buildah/blob/v1.45.2/pkg/parse/parse.go#L1416-L1461
   ## Pass `dockerfilePath` only for the main context, as BuildKit/Buildah
   ## apply the Containerfile/Dockerfile ignore file to it alone.
   if dockerfilePath != "":

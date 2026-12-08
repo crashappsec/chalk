@@ -20,6 +20,7 @@ import "./types"
 type NoticeTarget = object
   operation:        PodmanOperation
   leadingFlag:      Option[SafeFlagName]
+  unknownFlag:      Option[SafeFlagName]
   argStart:         int
   canLocalPushScan: bool
   isFarm:           bool
@@ -69,18 +70,34 @@ const
     "--url",
     "--volumepath",
   ]
+  # `--module` loads a containers.conf(5) module, which may set
+  # `[engine] remote` or storage options.
   podmanStoreOrRemoteFlags = [
     "-r",
     "--remote",
     "--transient-store",
     "-c",
     "--connection",
+    "--module",
     "--url",
     "--root",
     "--runroot",
     "--imagestore",
     "--storage-driver",
     "--storage-opt",
+  ]
+
+  # https://github.com/containers/podman/blob/v5.7.1/docs/source/markdown/podman.1.md#commands
+  podmanCommandNames = [
+    "artifact", "attach", "auto-update", "build", "buildx", "commit",
+    "completion", "compose", "container", "cp", "create", "diff", "events",
+    "exec", "export", "farm", "generate", "healthcheck", "help", "history",
+    "image", "images", "import", "info", "init", "inspect", "kill", "kube",
+    "load", "login", "logout", "logs", "machine", "manifest", "mount",
+    "network", "pause", "pod", "port", "ps", "pull", "push", "quadlet",
+    "rename", "restart", "rm", "rmi", "run", "save", "search", "secret",
+    "start", "stats", "stop", "system", "tag", "top", "umount", "unmount",
+    "unpause", "unshare", "untag", "update", "version", "volume", "wait",
   ]
 
 proc isExplicitTrueBool(value: string): bool =
@@ -193,13 +210,52 @@ proc skipGlobalFlags(args: seq[string], i: var int,
     return false
   return true
 
-proc noticeTarget(args: seq[string]): Option[NoticeTarget] =
+proc isUnknownGlobalFlag(cur: string): bool =
+  ## Whether skipGlobalFlags stopped at `cur` because it is not a documented
+  ## global flag, rather than help/version, `--`, or a missing operand.
+  if not cur.startsWith("-") or cur == "-" or cur == "--" or cur == "-c":
+    return false
+  for flag in ["-h", "--help", "-v", "--version"]:
+    if isTrueBoolFlag(cur, flag):
+      return false
+  return cur notin podmanGlobalValueFlags
+
+proc skipLeadingFlags(args: seq[string], i: var int,
+                      leadingFlag: var Option[SafeFlagName],
+                      unknownFlag: var Option[SafeFlagName],
+                      canLocalPushScan: var bool,
+                      stepOverUnknown: bool): bool =
+  ## skipGlobalFlags, optionally stepping over flags Chalk does not know
+  ## (hidden ones such as `--context`, or newer Podman releases) so policy can
+  ## still recognize the build or push they precede.
+  while true:
+    if skipGlobalFlags(args, i, leadingFlag, canLocalPushScan):
+      return true
+    if not stepOverUnknown or not isUnknownGlobalFlag(args[i]):
+      return false
+    if unknownFlag.isNone():
+      unknownFlag = safeFlagName(args[i])
+    canLocalPushScan = false
+    let inlineValue = '=' in args[i]
+    i += 1
+    # The flag's arity is unknown. Take the next word as its operand unless it
+    # names a Podman command, so `--bool run --name build` stays a `run`.
+    if not inlineValue and i < len(args) and
+        not args[i].startsWith("-") and args[i] notin podmanCommandNames:
+      i += 1
+
+proc noticeTarget(args: seq[string],
+                  stepOverUnknown = false): Option[NoticeTarget] =
   var
     i                = 0
     leadingFlag      = none(SafeFlagName)
+    unknownFlag      = none(SafeFlagName)
     canLocalPushScan = true
     isFarm           = false
-  if not skipGlobalFlags(args, i, leadingFlag, canLocalPushScan):
+  template skipFlags(j: untyped): bool =
+    skipLeadingFlags(args, j, leadingFlag, unknownFlag, canLocalPushScan,
+                     stepOverUnknown)
+  if not skipFlags(i):
     return none(NoticeTarget)
 
   if i >= len(args):
@@ -213,7 +269,7 @@ proc noticeTarget(args: seq[string]): Option[NoticeTarget] =
   of "pull":  operation = some(poPull)
   of "image":
     var j = i + 1
-    if not skipGlobalFlags(args, j, leadingFlag, canLocalPushScan) or j >= len(args):
+    if not skipFlags(j) or j >= len(args):
       return none(NoticeTarget)
     argStart = j + 1
     case args[j]
@@ -223,15 +279,13 @@ proc noticeTarget(args: seq[string]): Option[NoticeTarget] =
     else:        return none(NoticeTarget)
   of "buildx":
     var j = i + 1
-    if not skipGlobalFlags(args, j, leadingFlag, canLocalPushScan) or
-        j >= len(args) or args[j] != "build":
+    if not skipFlags(j) or j >= len(args) or args[j] != "build":
       return none(NoticeTarget)
     operation = some(poBuild)
     argStart = j + 1
   of "farm":
     var j = i + 1
-    if not skipGlobalFlags(args, j, leadingFlag, canLocalPushScan) or
-        j >= len(args) or args[j] != "build":
+    if not skipFlags(j) or j >= len(args) or args[j] != "build":
       return none(NoticeTarget)
     operation = some(poBuild)
     argStart = j + 1
@@ -244,6 +298,7 @@ proc noticeTarget(args: seq[string]): Option[NoticeTarget] =
   return some(NoticeTarget(
     operation:        operation.get(),
     leadingFlag:      leadingFlag,
+    unknownFlag:      unknownFlag,
     argStart:         argStart,
     canLocalPushScan: canLocalPushScan,
     isFarm:           isFarm,
@@ -359,14 +414,20 @@ proc passThrough(args: seq[string], reason: PodmanSkipReason): PodmanRoute =
     confidentialArgs: redacted.confidentialArgs,
   )
 
-proc unmatchedPassThrough(args: seq[string]): PodmanRoute =
-  let targetOpt = noticeTarget(args)
+proc unmatchedPassThrough(args: seq[string],
+                          stepOverUnknown = false): PodmanRoute =
+  let targetOpt = noticeTarget(args, stepOverUnknown)
   if targetOpt.isNone():
     return quietPassThrough(args)
   let target = targetOpt.get()
   let redacted = redactFallbackArgs(args)
   let reason =
-    if target.leadingFlag.isSome():
+    if target.unknownFlag.isSome():
+      PodmanSkipReason(
+        kind: psrUnsupportedFlag,
+        flag: target.unknownFlag,
+      )
+    elif target.leadingFlag.isSome():
       PodmanSkipReason(
         kind: psrUnsupportedFlag,
         flag: target.leadingFlag,
@@ -402,6 +463,10 @@ proc looksRemoteContext(value: string): bool =
     return true
   if value.endsWith(".git"):
     return true
+  # Buildah clones `github.com/...` even when a same-named local path exists.
+  # https://github.com/containers/buildah/blob/v1.45.2/define/types.go#L198-L204
+  if value.startsWith("github.com/"):
+    return true
   return false
 
 type
@@ -425,6 +490,8 @@ type
     bfrCacheFrom,
     bfrCacheTo,
     bfrLayers,
+    bfrSquash,
+    bfrSquashAll,
     bfrSkipUnusedStages,
     bfrSbomLast,
     bfrSbomScannerCommand
@@ -468,8 +535,8 @@ const buildFlags = [
   BuildFlagSpec(names: @["--layers"],        arity: bfaBare,          role: bfrLayers),
   BuildFlagSpec(names: @["--rm"],            arity: bfaBare,          role: bfrForward),
   BuildFlagSpec(names: @["--force-rm"],      arity: bfaBare,          role: bfrForward),
-  BuildFlagSpec(names: @["--squash"],        arity: bfaBare,          role: bfrForward),
-  BuildFlagSpec(names: @["--squash-all"],    arity: bfaBare,          role: bfrForward),
+  BuildFlagSpec(names: @["--squash"],        arity: bfaBare,          role: bfrSquash),
+  BuildFlagSpec(names: @["--squash-all"],    arity: bfaBare,          role: bfrSquashAll),
   BuildFlagSpec(names: @["--authfile"],      arity: bfaValue,         role: bfrAuthfile),
   BuildFlagSpec(names: @["--sbom"],          arity: bfaValue,         role: bfrSbomLast),
   BuildFlagSpec(names: @["--sbom-scanner-image"],
@@ -816,7 +883,11 @@ proc classifyTransfer(args: seq[string], kind: PodmanRouteKind,
   )
 
 proc classifyPodmanArgs*(args: seq[string],
-                         allowImplicitFileContext = false): PodmanRoute =
+                         allowImplicitFileContext = false,
+                         stepOverUnknownGlobals = false): PodmanRoute =
+  ## `stepOverUnknownGlobals` is for policy mode: a build or push behind an
+  ## unrecognized leading flag then gets a skip (evaluated under
+  ## `policy.on_error`) instead of a quiet passthrough.
   if len(args) == 0:
     return quietPassThrough(args)
   # `podman push IMAGE [DESTINATION]`, `podman pull IMAGE`
@@ -825,7 +896,7 @@ proc classifyPodmanArgs*(args: seq[string],
   if args[0] == "pull":
     return classifyTransfer(args, prPull, 1)
   if args[0] != "build":
-    return unmatchedPassThrough(args)
+    return unmatchedPassThrough(args, stepOverUnknownGlobals)
 
   var
     i              = 1
@@ -850,6 +921,8 @@ proc classifyPodmanArgs*(args: seq[string],
     cacheFrom: seq[string]
     cacheTo: seq[string]
     layers           = none(bool)
+    squash           = false
+    squashAllSeen    = false
     skipUnusedStages = none(bool)
     confidentialArgs: seq[PodmanConfidentialArg]
     pullPolicy     = bppMissing
@@ -896,8 +969,13 @@ proc classifyPodmanArgs*(args: seq[string],
           if eq > 0:
             buildArgs[value[0 ..< eq]] = value[eq + 1 .. ^1]
           elif eq < 0:
+            # Podman deletes an unset bare arg, so the ARG default applies
+            # even after an earlier `K=v`.
+            # https://github.com/containers/podman/blob/v5.7.1/cmd/podman/common/build.go#L345-L358
             if existsEnv(value):
               buildArgs[value] = getEnv(value)
+            else:
+              buildArgs.del(value)
         redactValue(matched.valueIndex, matched.equalsPrefix,
                     matched.flagName, value)
       of bfrFile:
@@ -968,6 +1046,10 @@ proc classifyPodmanArgs*(args: seq[string],
           cacheTo.add(value)
       of bfrLayers:
         layers = some(matched.kind == fmBare or isExplicitTrueBool(value))
+      of bfrSquash:
+        squash = matched.kind == fmBare or isExplicitTrueBool(value)
+      of bfrSquashAll:
+        squashAllSeen = true
       of bfrSkipUnusedStages:
         skipUnusedStages = some(matched.kind == fmBare or isExplicitTrueBool(value))
       of bfrSbomLast:
@@ -1000,6 +1082,11 @@ proc classifyPodmanArgs*(args: seq[string],
                     matched.flagName, value)
       i += matched.consumed
 
+  # Podman turns layers off for --squash, and for any --squash-all unless
+  # --layers is given, so --cache-from/--cache-to are then unused.
+  # https://github.com/containers/podman/blob/v5.7.1/cmd/podman/common/build.go#L362-L384
+  if squash or (squashAllSeen and layers.isNone()):
+    layers = some(false)
   if fileSeen and (fileArg == "" or fileArg == "-"):
     return passThrough(args, invalidFlagReason("--file"))
   if platformSeen and parseCommandPlatform(platform).isNone():

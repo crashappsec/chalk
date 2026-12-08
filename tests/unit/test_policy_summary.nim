@@ -229,6 +229,17 @@ proc testSubjectFindings() =
   # the per-finding reason is kept, the rule message goes to how-to-fix
   doAssert "certificate expired" in md, md
 
+  # `#` and `?` are kept in file paths; only URL subjects lose query and userinfo
+  for (subject, shown) in [("src/C#/Settings.cs", "`src/C#/Settings.cs`"),
+                           ("docs/faq?.md", "`docs/faq?.md`"),
+                           ("https://user:tok@git.example/repo.git?token=canary",
+                            "`https://git.example/repo.git`")]:
+    let f = PolicyFinding(policyId: "secrets@1", rule: "secrets", kind: "violation",
+                          subject: subject, reason: "secret found")
+    let rendered = renderPolicySummary(@[policy("secrets@1", "enforce", "blocked", @[f])], build())
+    doAssert shown in rendered, rendered
+    doAssert "canary" notin rendered and "tok@" notin rendered, rendered
+
 testAuditViolation()
 testSubjectFindings()
 testBlocked()

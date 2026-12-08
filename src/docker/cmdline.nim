@@ -71,8 +71,14 @@ proc extractBuildArgs(ctx: DockerInvocation) =
     for item in items:
       let ix = item.find('=')
       if ix == -1:
+        # An unset bare `--build-arg K` keeps an earlier `K=v` under buildx
+        # (https://github.com/docker/buildx/blob/v0.39.1/commands/build.go#L784-L802),
+        # but the legacy builder gets it as nil, so the ARG default applies
+        # (https://github.com/docker/cli/blob/v29.10.1/opts/parse.go#L59-L71).
         if existsEnv(item):
           ctx.foundBuildArgs[item] = getEnv(item)
+        elif getEnv("DOCKER_BUILDKIT") == "0" and not ctx.foundBuildx:
+          ctx.foundBuildArgs.del(item)
       else:
         if len(item) == ix + 1:
           ctx.foundBuildArgs[item[0 ..< ix]] = ""

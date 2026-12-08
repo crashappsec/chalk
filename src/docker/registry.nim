@@ -130,10 +130,10 @@ proc newAuthFileRegistryAccess*(authFile = ""): RegistryAccess =
   result.authConfig = loadRegistryAuthFile(path)
 
 proc newAuthFilesRegistryAccess*(authFiles: seq[string]): RegistryAccess =
-  ## Registry HTTP that searches `authFiles` in precedence order (matching
-  ## Podman/containers-image: choose the most specific match within the first
-  ## file that matches the target image). Does not read Docker daemon, Buildx,
-  ## or `~/.docker/config.json`.
+  ## Registry HTTP that searches only `authFiles`, in precedence order
+  ## (matching Podman/containers-image: choose the most specific match within
+  ## the first file that matches the target image). Does not discover Docker
+  ## daemon or Buildx configuration.
   result = newRegistryAccess()
   result.discoverDocker = false
   for path in authFiles:
@@ -141,7 +141,10 @@ proc newAuthFilesRegistryAccess*(authFiles: seq[string]): RegistryAccess =
       continue
     if result.authFile == "" and fileExists(path):
       result.authFile = path
-    let cfg = loadRegistryAuthFile(path)
+    var cfg = loadRegistryAuthFile(path)
+    if extractFilename(path) == ".dockercfg" and "auths" notin cfg:
+      # Legacy format: registries at the top level.
+      cfg = %*{"auths": cfg}
     if "auths" in cfg and cfg["auths"].kind == JObject:
       result.authConfigs.add(cfg)
   if len(result.authConfigs) == 0:
