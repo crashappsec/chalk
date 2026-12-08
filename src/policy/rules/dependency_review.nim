@@ -239,7 +239,8 @@ proc reviewContexts*(input: PolicyInput, refs: ReviewRefs): Option[seq[ReviewCon
       return none(seq[ReviewContext])
     var ignore: DockerIgnore
     try:
-      ignore = loadDockerignore(dir, input.mainContextDockerfile(dir))
+      ignore = loadDockerignore(dir, input.mainContextDockerfile(dir),
+                                input.preferContainerignore)
     except CatchableError:
       # docker cannot read it either; every manifest of the context counts
       trace("policy: could not read the .dockerignore of " & dir & ": " & getCurrentExceptionMsg())

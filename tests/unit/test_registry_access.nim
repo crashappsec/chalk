@@ -61,6 +61,48 @@ proc main() =
     assertEq(tokenFor(accessB, image), "Yjpi")
     doAssert tokenFor(accessA, image) != tokenFor(accessB, image)
 
+    let emptyFile = dir / "empty.json"
+    writeFile(emptyFile, """{"auths":{}}""")
+    let
+      mergedFallthrough = newAuthFilesRegistryAccess(@[emptyFile, fileB])
+      mergedPrecedence  = newAuthFilesRegistryAccess(@[fileA, fileB])
+    doAssert not mergedFallthrough.discoverDocker
+    assertEq(tokenFor(mergedFallthrough, image), "Yjpi")
+    assertEq(tokenFor(mergedPrecedence, image), "YTph")
+
+    # Cross-scope precedence: higher-priority file matching `registry.example`
+    # must win over lower-priority file matching `registry.example/team`.
+    let
+      runtimeScope = dir / "runtime-scope.json"
+      configScope  = dir / "config-scope.json"
+      scopedImg    = parseImage("registry.example/team/app@sha256:" & "b".repeat(64),
+                                defaultTag = "")
+      fallbackImg  = parseImage("other.example/app@sha256:" & "c".repeat(64),
+                                defaultTag = "")
+    writeAuth(runtimeScope, "registry.example", "cnVudGltZQ==")
+    writeFile(configScope, $(%*{
+      "auths": {
+        "registry.example/team": {"auth": "c3RhbGU="},
+        "other.example": {"auth": "b3RoZXI="},
+      },
+    }))
+    let scopedAccess = newAuthFilesRegistryAccess(@[runtimeScope, configScope])
+    withRegistryAccess(scopedAccess):
+      var scopedAuth = ""
+      for config in scopedImg.getConfigs(RegistryUseCase.ReadOnly):
+        let hdrs = config.authHeadersFor(scopedImg)
+        if hdrs.hasKey("Authorization"):
+          scopedAuth = hdrs["Authorization"]
+          break
+      assertEq(scopedAuth, "Basic cnVudGltZQ==")
+      var fallbackAuth = ""
+      for config in fallbackImg.getConfigs(RegistryUseCase.ReadOnly):
+        let hdrs = config.authHeadersFor(fallbackImg)
+        if hdrs.hasKey("Authorization"):
+          fallbackAuth = hdrs["Authorization"]
+          break
+      assertEq(fallbackAuth, "Basic b3RoZXI=")
+
     var sources: seq[string]
     withRegistryAccess(accessA):
       for config in image.getConfigs(RegistryUseCase.ReadOnly):

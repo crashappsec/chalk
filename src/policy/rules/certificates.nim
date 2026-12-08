@@ -403,7 +403,8 @@ proc scanFile(scan: var CertScan, full, report, entry: string,
                       "not checked: " & getCurrentExceptionMsg(), report))
 
 proc scanContexts*(dirs: seq[string], settings: CertificatesConfig,
-                   dockerfilePath = "", mainDir = ""): CertScan =
+                   dockerfilePath = "", mainDir = "",
+                   preferContainerignore = false): CertScan =
   ## Certificates in the build context directories. Paths are relative to
   ## the main context `mainDir`; certificates of other (named) contexts are
   ## reported with absolute paths. `dockerfilePath` only selects the
@@ -415,7 +416,8 @@ proc scanContexts*(dirs: seq[string], settings: CertificatesConfig,
     let ignore =
       if settings.honorDockerignore:
         try:
-          loadDockerignore(dir, if isMain: dockerfilePath else: "")
+          loadDockerignore(dir, if isMain: dockerfilePath else: "",
+                           preferContainerignore)
         except CatchableError:
           result.errors.add(newSubjectFinding(ruleName, "error", dir,
                             "could not read .dockerignore: " & getCurrentExceptionMsg()))
@@ -593,7 +595,8 @@ proc check*(settings: CertificatesConfig, input: PolicyInput, now = getTime()): 
                                    "no local build context to check"))
     return
   let scan = input.contextDirs.scanContexts(settings, input.dockerfilePath,
-                                            input.mainContextDir)
+                                            input.mainContextDir,
+                                            input.preferContainerignore)
   # Capped apart from the certificate findings: capFindings lists violations
   # first, which would push scan errors such as an incomplete scan out of the
   # list and into the "more" count.

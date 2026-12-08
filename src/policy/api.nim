@@ -50,6 +50,8 @@ type
     ## Dockerfile of a build, so rules can honor `<Dockerfile>.dockerignore`;
     ## empty for push or when read from stdin
     dockerfilePath*: string
+    ## Prefer `.containerignore` over `.dockerignore` (Podman/Buildah precedence).
+    preferContainerignore*: bool
     ## the Dockerfile docker reads from stdin (`-f -`), which has no path
     stdinDockerfile*: string
     ## build only: images the build pulls that are not part of the built

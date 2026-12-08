@@ -19,6 +19,7 @@ import ".."/[
   utils/envvars,
 ]
 import "."/[
+  exe,
   ids,
   util,
 ]
@@ -64,14 +65,47 @@ proc extractPlatforms*(ctx: DockerInvocation) =
   for platform in platforms:
     ctx.foundPlatforms.add(parseDockerPlatform(platform))
 
+proc usesLegacyBuildArgs(ctx: DockerInvocation): bool =
+  if ctx.foundBuildx:
+    return false
+  if buildKitDisabled():
+    return true
+  # Ask the CLI which build command it selected. This covers older clients,
+  # builder aliases and modern clients falling back when buildx is missing.
+  # The legacy CLI exposes --force-rm; buildx hides this compatibility flag.
+  var args: seq[string]
+  for name in ["config", "context", "host", "tls", "tlsverify", "tlscacert", "tlscert", "tlskey"]:
+    if name in ctx.processedFlags:
+      for value in unpack[seq[string]](ctx.processedFlags[name].getValue()):
+        if value == "" and name in ["tls", "tlsverify"]:
+          args.add("--" & name)
+        else:
+          args.add("--" & name & "=" & value)
+  let help = runDockerGetEverything(args & @["build", "--help"])
+  if help.exitCode == 0:
+    for line in help.stdout.splitLines():
+      if strutils.strip(line).startsWith("--force-rm "):
+        return true
+
 proc extractBuildArgs(ctx: DockerInvocation) =
   ctx.foundBuildArgs = newTable[string, string]()
   if "build-arg" in ctx.processedFlags:
     let items = unpack[seq[string]](ctx.processedFlags["build-arg"].getValue())
+    var legacy: Option[bool]
     for item in items:
       let ix = item.find('=')
       if ix == -1:
-        ctx.foundBuildArgs[item] = ""
+        # An unset bare `--build-arg K` keeps an earlier `K=v` under buildx
+        # (https://github.com/docker/buildx/blob/v0.39.1/commands/build.go#L784-L802),
+        # but the legacy builder gets it as nil, so the ARG default applies
+        # (https://github.com/docker/cli/blob/v29.10.1/opts/parse.go#L59-L71).
+        if existsEnv(item):
+          ctx.foundBuildArgs[item] = getEnv(item)
+        elif item in ctx.foundBuildArgs:
+          if legacy.isNone():
+            legacy = some(ctx.usesLegacyBuildArgs())
+          if legacy.get():
+            ctx.foundBuildArgs.del(item)
       else:
         if len(item) == ix + 1:
           ctx.foundBuildArgs[item[0 ..< ix]] = ""

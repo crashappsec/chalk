@@ -2634,6 +2634,7 @@ Each base image will break it into its individual components of:
 * `repo` - only the repo of the image
 * `tag` - only the tag of the image (if `:<tag>` is provided)
 * `digest` - only the digest of the image (if `@sha256:<digest>` is provided)
+* `alt_digests` - additional verified registry digests for the same base image, when available
 * `config_digest` - digest of the image config
 * `built` - `"true"` if the build uses the section (the target reaches it via
   `FROM`, `COPY --from` or `RUN --mount=from`, or the legacy builder is used),
@@ -2729,8 +2730,9 @@ keyspec DOCKER_COPY_IMAGES {
     system:   false
     since:    "0.4.9"
     doc:      """
-All images used in the Dockerfile `COPY --from` directives for all its sections.
-All `COPY` statements are grouped by the Dockerfile target/section.
+Images used by `COPY --from` and `RUN --mount=from`, grouped by Dockerfile
+stage. An entry with `unknown_from: true` records an unresolved source.
+A `RUN --mount` entry also carries `mount: true`.
 
 * `from` - name as `COPY` references image. Can be either base image or Dockerfile target/section name
 * `uri` - full name as its referenced in Dockerfile

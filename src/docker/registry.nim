@@ -70,6 +70,7 @@ type
     discoverDocker*:       bool
     authFile*:             string
     authConfig*:           JsonNode
+    authConfigs*:          seq[JsonNode]
     budget*:               Option[HttpBudget]
     strictReferrerLinks*:  bool
     lastRequestUri*:       Uri
@@ -88,6 +89,7 @@ type
     pinnedCert*:  string
     verifyMode*:  SslCVerifyMode
     auth*:        TableRef[string, string]                      # by namespace
+    authByFile*:  seq[TableRef[string, string]]                 # ordered per auth file
     wwwAuth*:     TableRef[string, TableRef[bool, HttpHeaders]] # by repo, httpmethod in HEAD,GET
     fallthrough*: bool # whether to fallthrough to next config on http errors
 
@@ -126,6 +128,27 @@ proc newAuthFileRegistryAccess*(authFile = ""): RegistryAccess =
   result.discoverDocker = false
   result.authFile = path
   result.authConfig = loadRegistryAuthFile(path)
+
+proc newAuthFilesRegistryAccess*(authFiles: seq[string]): RegistryAccess =
+  ## Registry HTTP that searches only `authFiles`, in precedence order
+  ## (matching Podman/containers-image: choose the most specific match within
+  ## the first file that matches the target image). Does not discover Docker
+  ## daemon or Buildx configuration.
+  result = newRegistryAccess()
+  result.discoverDocker = false
+  for path in authFiles:
+    if path == "":
+      continue
+    if result.authFile == "" and fileExists(path):
+      result.authFile = path
+    var cfg = loadRegistryAuthFile(path)
+    if extractFilename(path) == ".dockercfg" and "auths" notin cfg:
+      # Legacy format: registries at the top level.
+      cfg = %*{"auths": cfg}
+    if "auths" in cfg and cfg["auths"].kind == JObject:
+      result.authConfigs.add(cfg)
+  if len(result.authConfigs) == 0:
+    result.authConfig = %*{"auths": newJObject()}
 
 var
   dockerRegistryAccess* = newRegistryAccess()
@@ -180,38 +203,56 @@ proc authJson(access: RegistryAccess): JsonNode =
     return access.authConfig
   return getDockerAuthConfig()
 
+proc authJsons(access: RegistryAccess): seq[JsonNode] =
+  if len(access.authConfigs) > 0:
+    return access.authConfigs
+  return @[access.authJson()]
+
 proc withAuth(self: RegistryConfig): RegistryConfig =
-  result       = self
-  self.wwwAuth = newTable[string, TableRef[bool, HttpHeaders]]()
-  self.auth    = newTable[string, string]()
+  result          = self
+  self.wwwAuth    = newTable[string, TableRef[bool, HttpHeaders]]()
+  self.auth       = newTable[string, string]()
+  self.authByFile = @[]
   let
-    uri        = self.uri().withPort()
-    config     = currentRegistryAccess.authJson()
-  if "auths" notin config:
-    return
-  try:
-    for k, v in config{"auths"}.assertIs(JObject, "bad auths type").pairs():
-      let authUri = parseUriDefaultScheme(k).withDefaultPort(uri.port)
-      if authUri.registry() == uri.registry():
-        let token = v{"auth"}.getStr()
-        if token != "":
-          let namespace = authUri.authNamespace()
-          self.auth[namespace] = token
-          trace("docker: " & self.registry & " - found basic auth for " & k)
-  except:
-    trace("docker: invalid auth config: " & getCurrentExceptionMsg())
+    uri     = self.uri().withPort()
+    configs = currentRegistryAccess.authJsons()
+  for config in configs:
+    if "auths" notin config:
+      continue
+    let fileAuth = newTable[string, string]()
+    try:
+      for k, v in config{"auths"}.assertIs(JObject, "bad auths type").pairs():
+        let authUri = parseUriDefaultScheme(k).withDefaultPort(uri.port)
+        if authUri.registry() == uri.registry():
+          let token = v{"auth"}.getStr()
+          if token != "":
+            let namespace = authUri.authNamespace()
+            fileAuth[namespace] = token
+            if namespace notin self.auth:
+              self.auth[namespace] = token
+            trace("docker: " & self.registry & " - found basic auth for " & k)
+    except:
+      trace("docker: invalid auth config: " & getCurrentExceptionMsg())
+    if len(fileAuth) > 0:
+      self.authByFile.add(fileAuth)
 
 proc authHeadersFor(self: RegistryConfig, image: DockerImage): HttpHeaders =
   result = newHttpHeaders()
-  if len(self.auth) == 0:
-    return
   let parts = image.name.split('/')
-  for i in countdown(len(parts), 0):
-    let namespace = parts[0..<i].join("/")
-    if namespace in self.auth:
-      return newHttpHeaders(@[
-        ("Authorization", "Basic " & self.auth[namespace]),
-      ])
+  for fileAuth in self.authByFile:
+    for i in countdown(len(parts), 0):
+      let namespace = parts[0..<i].join("/")
+      if namespace in fileAuth:
+        return newHttpHeaders(@[
+          ("Authorization", "Basic " & fileAuth[namespace]),
+        ])
+  if len(self.authByFile) == 0 and len(self.auth) > 0:
+    for i in countdown(len(parts), 0):
+      let namespace = parts[0..<i].join("/")
+      if namespace in self.auth:
+        return newHttpHeaders(@[
+          ("Authorization", "Basic " & self.auth[namespace]),
+        ])
 
 proc iterDaemonSpecificRegistryConfigs(self:         DockerImage,
                                        withHttp    = true,

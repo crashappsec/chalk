@@ -7,6 +7,68 @@ import std/[os, parsecsv, sequtils, streams, strutils, tables]
 import ".."/[policy/engine, types]
 import "."/[dockerfile, ids, util]
 
+proc resolveBuildArgsTable(buildArgs: OrderedTableRef[string, string],
+                           targetPlatform: DockerPlatform = nil,
+                           buildPlatform: DockerPlatform = nil): Table[string, string] =
+  result = initTable[string, string]()
+  let
+    effBuild  = if buildPlatform != nil: buildPlatform else: getSystemBuildPlatform()
+    effTarget = if targetPlatform != nil: targetPlatform else: effBuild
+  for k, v in effBuild.args("BUILD"):
+    result[k] = v
+  for k, v in effTarget.args("TARGET"):
+    result[k] = v
+  if buildArgs != nil:
+    # Preserve explicit CLI values verbatim (including explicit empty `--build-arg K=`).
+    # Bare `--build-arg K` without `=` is resolved from the environment at CLI parse time.
+    for k, v in buildArgs:
+      result[k] = v
+
+proc newPolicyBuildInvocation*(dockerfileText: string,
+                               dockerfilePath = "",
+                               contextArg = "",
+                               target = "",
+                               buildArgs: OrderedTableRef[string, string] = nil,
+                               extraContexts: OrderedTableRef[string, string] = nil,
+                               cacheFrom: seq[string] = @[],
+                               cacheTo: seq[string] = @[],
+                               tags: seq[string] = @[],
+                               targetPlatform: DockerPlatform = nil,
+                               buildPlatform: DockerPlatform = nil): DockerInvocation =
+  ## Construct and evaluate a pure `DockerInvocation` from Containerfile/Dockerfile
+  ## text and CLI build inputs without invoking any container engine.
+  let foundBuildArgs = newTable[string, string]()
+  if buildArgs != nil:
+    for k, v in buildArgs:
+      foundBuildArgs[k] = v
+  let foundExtraContexts = newOrderedTable[string, string]()
+  if extraContexts != nil:
+    for k, v in extraContexts:
+      foundExtraContexts[k] = v
+  var parsedTags: seq[DockerImage]
+  for t in tags:
+    if t != "":
+      parsedTags.add(parseImage(t, defaultTag = ""))
+  let
+    effBuild  = if buildPlatform != nil: buildPlatform else: getSystemBuildPlatform()
+    effTarget = if targetPlatform != nil: targetPlatform else: effBuild
+  result = DockerInvocation(
+    cmd:                DockerCmd.build,
+    inDockerFile:       dockerfileText,
+    dockerFileLoc:      dockerfilePath,
+    foundContext:       contextArg,
+    foundTarget:        target,
+    foundBuildArgs:     foundBuildArgs,
+    foundExtraContexts: foundExtraContexts,
+    foundLabels:        newOrderedTable[string, string](),
+    dfDirectives:       newOrderedTable[string, string](),
+    foundCacheFrom:     cacheFrom,
+    foundCacheTo:       cacheTo,
+    foundTags:          parsedTags,
+    platforms:          @[effTarget],
+  )
+  result.evalAndExtractDockerfile(resolveBuildArgsTable(buildArgs, effTarget, effBuild))
+
 proc addDigest(digests: var seq[string], digest: string) =
   if digest != "" and digest notin digests:
     digests.add(digest)
@@ -17,7 +79,7 @@ proc addContext(input: var PolicyInput, context: NamedContext, stage, source: st
     discard # not a container image
   of nckUnresolved:
     input.errors.add(collectionError("cannot determine image identity for named context: " &
-                                     context.name & "=" & context.value))
+                                     context.name & "=" & sanitizeContextRef(context.value)))
   of nckImage:
     var digests: seq[string]
     digests.addDigest(context.image.digest)
@@ -41,10 +103,17 @@ proc buildSubjects*(ctx: DockerInvocation, allStages = false): PolicyInput =
       continue
     var digests: seq[string]
     digests.addDigest(section.image.digest)
+    for digest in section.altDigests:
+      digests.addDigest(digest)
     digests.addDigest(original.digest)
     result.subjects.add(PolicySubject(image: original, raw: $original, digests: digests,
                                       stage: section.alias, source: "from"))
   for section in sections:
+    if section.alias != "" and ctx.hasNamedContext(section.alias):
+      continue
+    if section.copies.anyIt(it.unknownFrom):
+      result.errors.add(collectionError("cannot determine the source of a COPY --from in stage: " &
+                                        section.alias))
     if section.unknownMount:
       result.errors.add(collectionError("cannot determine the source of a RUN --mount in stage: " &
                                         section.alias))
@@ -121,16 +190,19 @@ proc syntaxRefs(ctx: DockerInvocation): seq[string] =
     if image != "" and image notin result:
       result.add(image)
 
-proc addPullRefs*(input: var PolicyInput, ctx: DockerInvocation) =
+proc addPullRefs*(input: var PolicyInput, ctx: DockerInvocation,
+                  includeSyntax = true) =
   ## Images a build pulls besides its build inputs: the BuildKit frontend and
   ## registry cache imports. Only the registries rule checks them, as they
-  ## are not part of the built image.
-  for image in ctx.syntaxRefs():
-    let parsed = parseImage(image, defaultTag = "")
-    var digests: seq[string]
-    digests.addDigest(parsed.digest)
-    input.pullRefs.add(PolicySubject(image: parsed, raw: image, digests: digests,
-                                     source: "syntax"))
+  ## are not part of the built image. Engines that do not load BuildKit
+  ## frontends (such as Buildah/Podman) pass `includeSyntax = false`.
+  if includeSyntax:
+    for image in ctx.syntaxRefs():
+      let parsed = parseImage(image, defaultTag = "")
+      var digests: seq[string]
+      digests.addDigest(parsed.digest)
+      input.pullRefs.add(PolicySubject(image: parsed, raw: image, digests: digests,
+                                       source: "syntax"))
   for value in ctx.foundCacheFrom:
     try:
       let cacheRef = registryCacheRef(value)
@@ -230,6 +302,9 @@ proc pushSubjects*(chalk: ChalkObj): PolicyInput =
       continue
     var digests: seq[string]
     digests.addDigest(metadataString(fields.getOrDefault("digest", pack(""))))
+    if "alt_digests" in fields:
+      for digest in metadataList(fields["alt_digests"]):
+        digests.addDigest(metadataString(digest))
     digests.addDigest(image.digest)
     result.subjects.add(PolicySubject(image: image, raw: uri, digests: digests,
                                       stage: alias, source: "from"))
@@ -240,6 +315,12 @@ proc pushSubjects*(chalk: ChalkObj): PolicyInput =
         continue
       for item in metadataList(items):
         let fields = metadataTable(item)
+        let mount = metadataBool(fields.getOrDefault("mount", pack(false)))
+        if metadataBool(fields.getOrDefault("unknown_from", pack(false))):
+          let instruction = if mount: "RUN --mount" else: "COPY --from"
+          result.errors.add(collectionError("cannot determine the source of a " & instruction &
+                                            " in stage: " & alias))
+          continue
         let frm = metadataString(fields.getOrDefault("from", pack("")))
         let uri = metadataString(fields.getOrDefault("uri", pack("")))
         if frm == "":
@@ -260,9 +341,7 @@ proc pushSubjects*(chalk: ChalkObj): PolicyInput =
         let image = parseImage(uri, defaultTag = "")
         var digests: seq[string]
         digests.addDigest(image.digest)
-        let source =
-          if metadataBool(fields.getOrDefault("mount", pack(false))): "mount_from"
-          else: "copy_from"
+        let source = if mount: "mount_from" else: "copy_from"
         result.subjects.add(PolicySubject(image: image, raw: uri, digests: digests,
                                           stage: alias, source: source))
 

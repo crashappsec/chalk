@@ -26,15 +26,29 @@ type
     patterns*: seq[string] # valid patterns, in order, leading `/` removed
     invalid*:  seq[string] # lines skipped as invalid patterns
 
-proc dockerignorePath*(dir: string, dockerfilePath = ""): string =
-  ## The ignore file docker applies to context `dir`:
-  ## `<Dockerfile>.dockerignore` when it exists, else `<dir>/.dockerignore`,
-  ## else empty. Pass `dockerfilePath` only for the main context, as BuildKit
-  ## applies the Dockerfile's ignore file to it alone.
+proc dockerignorePath*(dir: string, dockerfilePath = "",
+                       preferContainerignore = false): string =
+  ## The ignore file applied to context `dir`.
+  ## For Docker (`preferContainerignore = false`):
+  ##   `<Dockerfile>.dockerignore`, else `<dir>/.dockerignore`.
+  ## For Podman/Buildah (`preferContainerignore = true`):
+  ##   `<Containerfile>.dockerignore`, else `<Containerfile>.containerignore`,
+  ##   else `<dir>/.containerignore`, else `<dir>/.dockerignore`.
+  ##   https://github.com/containers/buildah/blob/v1.45.2/pkg/parse/parse.go#L1416-L1461
+  ## Pass `dockerfilePath` only for the main context, as BuildKit/Buildah
+  ## apply the Containerfile/Dockerfile ignore file to it alone.
   if dockerfilePath != "":
     let specific = dockerfilePath & ".dockerignore"
     if fileExists(specific):
       return specific
+    if preferContainerignore:
+      let specificContainer = dockerfilePath & ".containerignore"
+      if fileExists(specificContainer):
+        return specificContainer
+  if preferContainerignore:
+    let rootContainer = dir / ".containerignore"
+    if fileExists(rootContainer):
+      return rootContainer
   let root = dir / ".dockerignore"
   if fileExists(root):
     return root
@@ -80,10 +94,11 @@ proc parseDockerignore*(content: string, path = ""): DockerIgnore =
       continue
     result.patterns.add((if negate: "!" else: "") & pattern)
 
-proc loadDockerignore*(dir: string, dockerfilePath = ""): DockerIgnore =
-  ## The patterns of `dockerignorePath(dir, dockerfilePath)`; none when there
-  ## is no ignore file. Raises `IOError` when it cannot be read.
-  let path = dir.dockerignorePath(dockerfilePath)
+proc loadDockerignore*(dir: string, dockerfilePath = "",
+                       preferContainerignore = false): DockerIgnore =
+  ## The patterns of `dockerignorePath(dir, dockerfilePath, preferContainerignore)`;
+  ## none when there is no ignore file. Raises `IOError` when it cannot be read.
+  let path = dir.dockerignorePath(dockerfilePath, preferContainerignore)
   if path == "":
     return
   result = parseDockerignore(readFile(path), path)

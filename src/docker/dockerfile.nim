@@ -10,7 +10,9 @@
 import std/[
   algorithm,
   options,
+  parsecsv,
   sequtils,
+  streams,
   strutils,
   tables,
   unicode,
@@ -409,36 +411,80 @@ proc evalOneVarSub(ctx:    DockerParse,
                    sub:    VarSub,
                    errors: var seq[string]): string =
   let name = sub.name.toUpperAscii()
-  if name in ctx.envs:
-    if sub.plus:
-      return ctx.evalSubstitutions(sub.default.get(), errors)
-    else:
-      return ctx.nestedSubstitution(ctx.envs[name], errors)
-
+  var
+    found = false
+    val   = ""
+    key   = ""
+  if sub.name in ctx.envs:
+    key = sub.name
+  elif name in ctx.envs:
+    key = name
+  if key != "":
+    found = true
+    val   = ctx.envs[key]
+    if key in ctx.baseDependentEnvs:
+      if ctx.baseEnvScope:
+        ctx.sawBaseEnv = true
+      else:
+        errors.add("Variable '" & key &
+                   "' depends on the base image environment.")
+  elif sub.name in ctx.args:
+    found = true
+    val   = ctx.args[sub.name]
   elif name in ctx.args:
-    if sub.plus:
-      return ctx.evalSubstitutions(sub.default.get(), errors)
-    else:
-      return ctx.nestedSubstitution(ctx.args[name], errors)
+    found = true
+    val   = ctx.args[name]
 
+  if found:
+    if sub.plus:
+      if val != "":
+        return ctx.evalSubstitutions(sub.default.get(), errors)
+      return ""
+    if sub.minus and val == "":
+      return ctx.evalSubstitutions(sub.default.get(), errors)
+    return ctx.nestedSubstitution(val, errors)
+
+  # Undeclared in the Containerfile, so the base image may set it. The host
+  # environment is deliberately not consulted: it would shadow --build-arg
+  # values and does not reach the build. A malformed `${` stays an error.
+  let fromBaseEnv = ctx.baseEnvScope and sub.error == ""
+  if fromBaseEnv:
+    ctx.sawBaseEnv = true
   if sub.minus:
     return ctx.evalSubstitutions(sub.default.get(), errors)
+  if sub.plus or fromBaseEnv:
+    return ""
 
   errors.add("Variable '" & name & "' was not set; using the empty string.")
 
   return ""
 
 # Cannot have substitutions, so it's easy to parse.
-proc parseArg(ctx: DockerParse, t: DockerCommand) =
+proc parseArg(ctx: DockerParse, t: DockerCommand, heading: Table[string, string]) =
   let i = t.rawArg.find("=")
-  if i == -1:
-    ctx.args[t.rawArg] = ""
-  else:
-    let
-      name = unicode.strip(t.rawArg[0 ..< i])
-      val  = unicode.strip(t.rawArg[i + 1 .. ^1])
+  let name = unicode.strip(if i < 0: t.rawArg else: t.rawArg[0 ..< i])
+  if name in ctx.inArgs:
+    ctx.args[name] = ctx.inArgs[name]
+  elif i >= 0:
+    ctx.args[name] = unicode.strip(t.rawArg[i + 1 .. ^1])
+  elif name notin ctx.args:
+    ctx.args[name] = heading.getOrDefault(name)
 
-    ctx.args[name] = val
+template inBaseEnvScope(ctx: DockerParse, body: untyped) =
+  ## Evaluates `body` where variables may come from the base image; sets
+  ## `ctx.sawBaseEnv` when one was used.
+  ctx.baseEnvScope = true
+  ctx.sawBaseEnv   = false
+  try:
+    body
+  finally:
+    ctx.baseEnvScope = false
+
+proc evalEnvValue(ctx:    DockerParse,
+                  toks:   seq[LineToken],
+                  errors: var seq[string]): string =
+  ctx.inBaseEnvScope:
+    result = ctx.evalSubstitutions(toks, errors)
 
 proc parseEnvNoEq(ctx: DockerParse, toks: seq[LineToken]): seq[string] =
   if toks[0].kind != ltWord or len(toks[0].varSubs) != 0:
@@ -446,13 +492,19 @@ proc parseEnvNoEq(ctx: DockerParse, toks: seq[LineToken]): seq[string] =
 
   var errs: seq[string] = @[]
 
-  ctx.envs[toks[0].contents[0]] = ctx.evalSubstitutions(toks[2 .. ^1], errs)
+  let key = toks[0].contents[0]
+  ctx.envs[key] = ctx.evalEnvValue(toks[2 .. ^1], errs)
+  if ctx.sawBaseEnv:
+    ctx.baseDependentEnvs.incl(key)
+  else:
+    ctx.baseDependentEnvs.excl(key)
 
   return errs
 
 proc parseEnvWithEq(ctx: DockerParse, toks: seq[LineToken]): seq[string] =
   var
     toApply: Table[string, string]
+    unknown: HashSet[string]
     errs:    seq[string] = @[]
     i:       int         = 0
     n:       int
@@ -468,11 +520,13 @@ proc parseEnvWithEq(ctx: DockerParse, toks: seq[LineToken]): seq[string] =
       errs.add("Expected '=' after " & toks[i].contents)
       return
     i = i + 1
-    rhs = ""
 
+    let start = i
     while i < len(toks) and toks[i].kind != ltSpace:
-      rhs &= ctx.evalSubstitutions(toks[i], errs)
       i = i + 1
+    rhs = ctx.evalEnvValue(toks[start ..< i], errs)
+    if ctx.sawBaseEnv:
+      unknown.incl(toks[n].contents[0])
 
     toApply[toks[n].contents[0]] = rhs
     toks.skipWhiteSpace(i)
@@ -480,6 +534,10 @@ proc parseEnvWithEq(ctx: DockerParse, toks: seq[LineToken]): seq[string] =
 
   for k, v in toApply:
     ctx.envs[k] = v
+    if k in unknown:
+      ctx.baseDependentEnvs.incl(k)
+    else:
+      ctx.baseDependentEnvs.excl(k)
 
   return errs
 
@@ -517,13 +575,16 @@ proc parseAddOrCopy[T: InfoBase](ctx: DockerParse, t: DockerCommand): T =
     result.error = "No arguments given"
     return
 
-  while i != len(toks):
-    if toks[i].kind == ltOther:
-      result.error = "Unknown token in argument"
-      return
-    args.add(ctx.evalSubstitutions(toks[i], errs))
-    i += 1
-    skipWhiteSpace(toks, i)
+  # Paths may use the base image's environment (`COPY . $HOME/app`); they
+  # never select an image, so an unknown value is not an error.
+  ctx.inBaseEnvScope:
+    while i != len(toks):
+      if toks[i].kind == ltOther:
+        result.error = "Unknown token in argument"
+        return
+      args.add(ctx.evalSubstitutions(toks[i], errs))
+      i += 1
+      skipWhiteSpace(toks, i)
 
   result.rawDst = args[^1]
   result.rawSrc = args[0 ..< ^1]
@@ -531,33 +592,70 @@ proc parseAddOrCopy[T: InfoBase](ctx: DockerParse, t: DockerCommand): T =
   if len(errs) != 0:
     result.error = errs.join("\n")
 
-proc parseRun(ctx: DockerParse, t: DockerCommand): RunInfo =
-  ## only --mount flags are kept as they can depend on other stages;
-  ## the shell command after them is not lexed
-  result = RunInfo(startLine: t.startLine, endLine: t.endLine)
-  for word in strutils.splitWhitespace(t.rawArg):
-    if not word.startsWith("--"):
+iterator runFlags(line: string, escape: char): string =
+  ## Dockerfile builder flags are unquoted before their CSV values are parsed.
+  var i = 0
+  while i < line.len:
+    while i < line.len and line[i] in Whitespace:
+      inc i
+    if not line.continuesWith("--", i):
       break
-    if not word.startsWith("--mount="):
-      continue
-    try:
-      let toks = ctx.lexSubableLine(t, word)
-      var i    = 0
-      let flag = ctx.parseOneFlag(toks, i)
-      if flag.isNone() or i != len(toks):
-        result.error = "could not parse " & word
+    var word = ""
+    var quote = '\0'
+    while i < line.len:
+      let c = line[i]
+      inc i
+      if c == escape and i < line.len:
+        word.add(line[i])
+        inc i
+      elif quote == '\0' and c in Whitespace:
+        break
+      elif c == quote:
+        quote = '\0'
+      elif quote == '\0' and c in {'"', '\''}:
+        quote = c
       else:
-        result.mounts.add(flag.get())
-    except:
-      result.error = "could not parse " & word & ": " & getCurrentExceptionMsg()
+        word.add(c)
+    if word == "--":
+      break
+    yield word
 
-proc mountSource(mount: string): string =
-  ## https://docs.docker.com/reference/dockerfile/#run---mount
-  for field in mount.split(','):
-    let parts = field.split('=', maxsplit = 1)
-    if len(parts) == 2 and strutils.strip(parts[0]).toLowerAscii() == "from":
-      return strutils.strip(strutils.strip(parts[1]), chars = {'"', '\''})
-  return ""
+proc parseRun(ctx: DockerParse, t: DockerCommand): RunInfo =
+  result = RunInfo(startLine: t.startLine, endLine: t.endLine)
+  const prefix = "--mount="
+  for word in runFlags(t.rawArg, char(ctx.currentEscape)):
+    if not word.startsWith(prefix):
+      continue
+    var csv: CsvParser
+    csv.open(newStringStream(word[prefix.len .. ^1]), "RUN --mount")
+    try:
+      if not csv.readRow():
+        result.error = "missing value for --mount"
+      # Buildah expands the whole flag first (imagebuilder/dispatchers.go).
+      # Policy considers explicit source fields and leaves base-controlled paths alone.
+      for field in csv.row:
+        let sub = field.rfind("${")
+        if sub >= 0 and field.find('}', sub + 2) < 0:
+          result.unknownMount = true
+          continue
+        let parts = field.split('=', maxsplit = 1)
+        if strutils.strip(parts[0]).toLowerAscii() != "from":
+          continue
+        if parts.len == 1:
+          result.unknownMount = true
+          continue
+        var errors: seq[string]
+        ctx.inBaseEnvScope:
+          let toks = ctx.lexSubableLine(t, strutils.strip(parts[1]))
+          let source = ctx.evalSubstitutions(toks, errors)
+          if ctx.sawBaseEnv or errors.len > 0:
+            result.unknownMount = true
+          elif source != "":
+            result.mounts.add(source)
+    except CatchableError:
+      result.error = "could not parse RUN --mount: " & getCurrentExceptionMsg()
+    finally:
+      csv.close()
 
 proc parseFrom(ctx: DockerParse, t: DockerCommand): FromInfo =
   let toks = ctx.lexSubableLine(t, t.rawArg)
@@ -819,8 +917,6 @@ proc topLevelLex(ctx: DockerParse) =
 proc baseDockerParse(s: Stream): DockerParse =
   result = DockerParse(stream: s, sourceLines: s.readAll().splitLines(),
                        currentEscape: Rune('\\'))
-  for k, v in envPairs():
-    result.envs[k] = v
   result.topLevelLex()
 
 template firstFromCheck() =
@@ -889,9 +985,16 @@ proc parseAndEval(s:      Stream,
 
   var
     parse        = s.baseDockerParse()
+    scope        = parse
+    stages: Table[string, DockerParse]
     gotFirstFrom = false
     res: seq[InfoBase] = @[]
 
+  parse.inArgs = args
+  for key in ["BUILDPLATFORM", "BUILDOS", "BUILDARCH", "BUILDVARIANT",
+              "TARGETPLATFORM", "TARGETOS", "TARGETARCH", "TARGETVARIANT"]:
+    if key in args:
+      parse.args[key] = args[key]
   for tok in parse.tokens:
     let tokenErrorCount = len(errors)
     if len(tok.errors) != 0:
@@ -911,21 +1014,35 @@ proc parseAndEval(s:      Stream,
     case cmd.name
     of "RUN":
       firstFromCheck()
-      res.add(parse.parseRun(cmd))
+      res.add(scope.parseRun(cmd))
     of "ARG":
-      parse.parseArg(cmd)
+      scope.parseArg(cmd, parse.args)
     of "ENV":
       firstFromCheck()
-      errors &= parse.parseEnv(cmd)
+      errors &= scope.parseEnv(cmd)
     of "FROM":
       gotFirstFrom = true
-      res.add(parse.parseFrom(cmd))
+      let item = parse.parseFrom(cmd)
+      res.add(item)
+      # FROM uses global arguments. Each stage inherits its parent's ENV and
+      # ARG values, while an external base supplies an unknown environment.
+      var fromErrors: seq[string]
+      let image = parse.evalOrReturnEmptyString(item.image, fromErrors)
+      scope = DockerParse(currentEscape: parse.currentEscape, inArgs: args)
+      if image.toLowerAscii() in stages:
+        let parent = stages[image.toLowerAscii()]
+        scope.args = parent.args
+        scope.envs = parent.envs
+        scope.baseDependentEnvs = parent.baseDependentEnvs
+      if item.asArg.isSome():
+        let alias = parse.evalOrReturnEmptyString(item.asArg, fromErrors)
+        stages[alias.toLowerAscii()] = scope
     of "SHELL":
       firstFromCheck()
       res.add(parse.parseShell(cmd))
     of "LABEL":
       firstFromCheck()
-      res.add(parse.parseLabel(cmd))
+      res.add(scope.parseLabel(cmd))
     of "ENTRYPOINT":
       firstFromCheck()
       res.add(parse.parseEntryPoint(cmd))
@@ -940,21 +1057,24 @@ proc parseAndEval(s:      Stream,
       res.add(parse.parseOnBuild(cmd))
     of "ADD":
       firstFromCheck()
-      res.add(parseAddOrCopy[AddInfo](parse, cmd))
+      res.add(parseAddOrCopy[AddInfo](scope, cmd))
     of "COPY":
       firstFromCheck()
-      res.add(parseAddOrCopy[CopyInfo](parse, cmd))
+      let copy = parseAddOrCopy[CopyInfo](scope, cmd)
+      if "--from" in copy.flags:
+        var fromErrors: seq[string]
+        scope.inBaseEnvScope:
+          let source = scope.evalFlag(copy.flags["--from"], fromErrors)
+          copy.unknownFrom = scope.sawBaseEnv or fromErrors.len > 0 or source == ""
+          if not copy.unknownFrom:
+            copy.frm = source
+      res.add(copy)
     else:
       firstFromCheck()
 
     if len(errors) > commandErrorCount:
       issues.addIssue(cfikSyntax, containerInstruction(cmd.name),
                       some(cmd.startLine + 1))
-
-  # input args take precedence over any ARG params
-  parse.inArgs = args
-  for k, v in args:
-    parse.args[k] = v
 
   return (parse, res)
 
@@ -1031,21 +1151,12 @@ proc evalAndExtractDockerfile*(ctx: DockerInvocation, args: Table[string, string
       for k, v in LabelInfo(obj).labels:
         labels[k] = v
     elif obj of CopyInfo:
-      let copy = CopyInfo(obj)
-      if "--from" in copy.flags:
-        copy.frm = parse.evalFlag(copy.flags["--from"], errors)
-      section.copies.add(copy)
+      section.copies.add(CopyInfo(obj))
     elif obj of RunInfo:
       let run = RunInfo(obj)
-      if run.error != "":
+      if run.error != "" or run.unknownMount:
         section.unknownMount = true
-      for flag in run.mounts:
-        let before = len(errors)
-        let source = mountSource(parse.evalFlag(flag, errors))
-        if len(errors) != before:
-          section.unknownMount = true
-        elif source != "":
-          section.mounts.add(source)
+      section.mounts.add(run.mounts)
 
     # TODO: when we support CopyInfo, we need to add a case for it here
     # to save the source location as a hint for where to look for git info
@@ -1201,6 +1312,68 @@ proc contextKey(name: string): string =
   except CatchableError:
     return ""
 
+proc isDigestSuffix(afterAt: string): bool =
+  for algo in ["sha256:", "sha512:", "sha384:", "blake3:"]:
+    if afterAt.startsWith(algo):
+      return true
+  return false
+
+proc sanitizeContextRef*(value: string): string =
+  ## Strip URL userinfo (`user:pass@`) and query strings (`?token=...`) from
+  ## named build-context references while preserving local paths, digest-pinned
+  ## image refs (`docker-image://alpine@sha256:...`), and git `#ref:subdir`
+  ## fragments.
+  result = value
+  let scheme = result.find("://")
+  if scheme >= 0:
+    let
+      start = scheme + 3
+      slash = result.find('/', start)
+      qmark = result.find('?', start)
+      hash  = result.find('#', start)
+    var authEnd = len(result)
+    for pos in [slash, qmark, hash]:
+      if pos >= 0 and pos < authEnd:
+        authEnd = pos
+    let authority = result[start ..< authEnd]
+    var at = authority.rfind('@')
+    # Single-segment digest-pinned image refs like `docker-image://alpine@sha256:...`
+    # have no `/` before `@sha256:`; do not mistake the digest separator for userinfo.
+    if at >= 0 and isDigestSuffix(authority[at + 1 .. ^1]):
+      at = authority[0 ..< at].rfind('@')
+    if at >= 0:
+      result = result[0 ..< start] & result[start + at + 1 .. ^1]
+    let q = result.find('?')
+    if q >= 0:
+      let h = result.find('#', q)
+      if h >= 0:
+        result = result[0 ..< q] & result[h .. ^1]
+      else:
+        result = result[0 ..< q]
+
+const
+  imageContextPrefixes = [
+    "docker-image://",
+    "container-image://",
+    "docker://",
+  ]
+  localUrlContextPrefixes = [
+    "http://",
+    "https://",
+    "git://",
+    "ssh://",
+  ]
+  unresolvedContextPrefixes = [
+    "oci-layout://",
+    "target:",
+    "oci-archive:",
+    "docker-archive:",
+    "containers-storage:",
+    "docker-daemon:",
+    "oci:",
+    "dir:",
+  ]
+
 proc namedContext*(ctx: DockerInvocation, name: string): Option[NamedContext] =
   ## Never raises: unsupported context values are reported as unresolved
   ## so callers outside the policy error boundary stay safe.
@@ -1214,14 +1387,31 @@ proc namedContext*(ctx: DockerInvocation, name: string): Option[NamedContext] =
     if k != key and not k.startsWith(key & "::"):
       continue
     var context = NamedContext(name: k, value: value, kind: nckLocal)
-    if value.startsWith("docker-image://"):
-      try:
-        context.image = parseImage(value["docker-image://".len .. ^1], defaultTag = "")
-        context.kind = if context.image.repo == "": nckUnresolved else: nckImage
-      except CatchableError:
-        context.kind = nckUnresolved
-    elif value.startsWith("oci-layout://"):
-      context.kind = nckUnresolved
+    var matchedImage = false
+    for prefix in imageContextPrefixes:
+      if value.startsWith(prefix):
+        matchedImage = true
+        try:
+          context.image = parseImage(value[prefix.len .. ^1], defaultTag = "")
+          context.kind = if context.image.repo == "": nckUnresolved else: nckImage
+        except CatchableError:
+          context.kind = nckUnresolved
+        break
+    if not matchedImage:
+      var isLocalUrl = false
+      for prefix in localUrlContextPrefixes:
+        if value.startsWith(prefix):
+          isLocalUrl = true
+          break
+      if not isLocalUrl:
+        var unresolved = "://" in value
+        if not unresolved:
+          for prefix in unresolvedContextPrefixes:
+            if value.startsWith(prefix):
+              unresolved = true
+              break
+        if unresolved:
+          context.kind = nckUnresolved
     return some(context)
   return none(NamedContext)
 
@@ -1245,8 +1435,6 @@ proc copyStage*(ctx: DockerInvocation, frm: string): DockerFileSection =
     result = ctx.dfSections[parseInt(frm)]
 
 proc stageDependencies(ctx: DockerInvocation, section: DockerFileSection): seq[DockerFileSection] =
-  if section.alias != "" and ctx.namedContext(section.alias).isSome():
-    return # the context replaces the whole stage
   if section.parent != nil:
     result.add(section.parent)
   for frm in section.copies.mapIt(it.frm) & section.mounts:
@@ -1257,21 +1445,30 @@ proc stageDependencies(ctx: DockerInvocation, section: DockerFileSection): seq[D
 
 proc builtDockerSections*(ctx: DockerInvocation, allStages = false): seq[DockerFileSection] =
   ## Stages BuildKit builds for the target, in Dockerfile order: those reachable
-  ## through FROM, COPY --from and RUN --mount=from. The legacy builder
-  ## (allStages) builds every stage.
+  ## through FROM, COPY --from and RUN --mount=from. When `allStages` is true
+  ## (legacy Docker builder or Buildah `--skip-unused-stages=false`), every
+  ## stage up to and including the selected target is built.
   ## https://docs.docker.com/build/building/multi-stage/#differences-between-legacy-builder-and-buildkit
+  if len(ctx.dfSections) == 0:
+    return @[]
+  let target = ctx.getTargetDockerSection()
+  let targetIdx = ctx.dfSections.find(target)
+  let targetSections = if targetIdx >= 0: ctx.dfSections[0 .. targetIdx]
+                       else: ctx.dfSections
   if allStages:
-    return ctx.dfSections
+    return targetSections
   var
     seen:    seq[DockerFileSection]
-    pending = @[ctx.getTargetDockerSection()]
+    pending = @[target]
   while len(pending) > 0:
     let s = pending.pop()
     if s in seen:
       continue
-    if s.unknownMount:
-      return ctx.dfSections # cannot tell what else it uses
     seen.add(s)
+    if s.alias != "" and ctx.hasNamedContext(s.alias):
+      continue # the context replaces the whole stage, including its instructions
+    if s.unknownMount or s.copies.anyIt(it.unknownFrom):
+      return targetSections # cannot tell what else it uses up to target
     pending.add(ctx.stageDependencies(s))
   return ctx.dfSections.filterIt(it in seen)
 
@@ -1298,66 +1495,78 @@ proc baseImageInfo(ctx: DockerInvocation, section: DockerFileSection): BaseImage
       return
     s = s.parent
 
-proc addImageFields[T](result: var T, image: DockerImage, context: Option[NamedContext]) =
+proc addImageFields(fields: ChalkDict, image: DockerImage, context: Option[NamedContext]) =
   if context.isSome():
-    result["named_context"] = context.get().value
+    fields["named_context"] = pack(sanitizeContextRef(context.get().value))
   if not image.exists():
     # unresolved context: there is no image identity to record
-    result["uri"] = ""
+    fields["uri"] = pack("")
     return
-  result["uri"]      = $image
-  result["repo"]     = image.repo
+  fields["uri"]      = pack($image)
+  fields["repo"]     = pack(image.repo)
   if image.registry != "":
-    result["registry"] = image.registry
-  result["name"]     = image.name
+    fields["registry"] = pack(image.registry)
+  fields["name"]     = pack(image.name)
   if image.tag != "":
-    result["tag"]    = image.tag
+    fields["tag"]    = pack(image.tag)
   if image.digest != "":
-    result["digest"] = image.digest
+    fields["digest"] = pack(image.digest)
 
-proc formatBaseImage(ctx: DockerInvocation, section: DockerFileSection, built: bool): TableRef[string, string] =
+proc formatBaseImage(ctx: DockerInvocation, section: DockerFileSection, built: bool): ChalkDict =
   let
     base = ctx.getBaseDockerSection(section)
     info = ctx.baseImageInfo(section)
-  result = newTable[string, string]()
+  result = ChalkDict()
   # lets consumers tell these marks apart from ones that predate named context metadata
-  result["named_contexts"] = "resolved"
-  result["built"]          = $built
-  result["from"]     = $section.image
+  result["named_contexts"] = pack("resolved")
+  result["built"]          = pack($built)
+  result["from"]     = pack($section.image)
   result.addImageFields(info.image, info.context)
   if base.chalk != nil:
     let
       config   = unpack[string](base.chalk.collectedData.getOrDefault("_IMAGE_CONFIG_DIGEST", pack("")))
       metadata = unpack[string](base.chalk.collectedData.getOrDefault("_METADATA_ID", pack("")))
     if config != "":
-      result["config_digest"] = config
+      result["config_digest"] = pack(config)
     if metadata != "":
-      result["metadata_id"]   = metadata
+      result["metadata_id"]   = pack(metadata)
+  if info.context.isNone() and base.altDigests.len > 0:
+    result["alt_digests"] = pack(base.altDigests)
+
+proc stageDictKey*(sections: seq[DockerFileSection], idx: int): string =
+  let alias = sections[idx].alias
+  if alias != "":
+    return alias
+  var lastUnnamed = -1
+  for i, s in sections:
+    if s.alias == "":
+      lastUnnamed = i
+  if idx == lastUnnamed:
+    return ""
+  return $idx
 
 proc formatBaseImages*(ctx: DockerInvocation, allStages = false): ChalkDict =
   result = ChalkDict()
   let built = ctx.builtDockerSections(allStages)
-  for section in ctx.dfSections:
-    result[section.alias] = pack(ctx.formatBaseImage(section, section in built))
+  for idx, section in ctx.dfSections:
+    let key = stageDictKey(ctx.dfSections, idx)
+    result[key] = pack(ctx.formatBaseImage(section, section in built))
 
 proc formatCopyImage(ctx: DockerInvocation, frm: string): ChalkDict =
-  var fields = newTable[string, string]()
+  result = ChalkDict()
   let stage = ctx.copyStage(frm)
   if stage != nil:
     let info = ctx.baseImageInfo(stage)
-    fields.addImageFields(info.image, info.context)
+    result.addImageFields(info.image, info.context)
   else:
     let context = ctx.namedContext(frm)
     let image =
       if context.isSome(): (if context.get().kind == nckImage: context.get().image else: ("", "", ""))
       else: parseImage(frm, defaultTag = "")
-    fields.addImageFields(image, context)
-  result = ChalkDict()
+    result.addImageFields(image, context)
   result["from"] = pack(frm)
   if stage != nil:
     result["from_stage"] = pack(true)
-  for k, v in fields:
-    result[k] = pack(v)
 
 proc copiesFromImage(ctx: DockerInvocation, frm: string): bool =
   ## false for local directory contexts, which are not images
@@ -1371,14 +1580,26 @@ proc copiesFromImage(ctx: DockerInvocation, frm: string): bool =
 proc formatCopyImages*(ctx: DockerInvocation): ChalkDict =
   ## RUN --mount=from= sources are recorded too, as push checks them like COPY --from
   result = ChalkDict()
-  for section in ctx.dfSections:
+  for idx, section in ctx.dfSections:
+    if section.alias != "" and ctx.hasNamedContext(section.alias):
+      continue
     var copies: seq[ChalkDict] = @[]
     for copy in section.copies:
+      if copy.unknownFrom:
+        let item = ChalkDict()
+        item["unknown_from"] = pack(true)
+        copies.add(item)
+        continue
       if not ctx.copiesFromImage(copy.frm):
         continue
       let item = ctx.formatCopyImage(copy.frm)
       item["src"]  = pack(copy.rawSrc)
       item["dest"] = pack(copy.rawDst)
+      copies.add(item)
+    if section.unknownMount:
+      let item = ChalkDict()
+      item["unknown_from"] = pack(true)
+      item["mount"] = pack(true)
       copies.add(item)
     for frm in section.mounts:
       if not ctx.copiesFromImage(frm):
@@ -1387,7 +1608,7 @@ proc formatCopyImages*(ctx: DockerInvocation): ChalkDict =
       item["mount"] = pack(true)
       copies.add(item)
     if len(copies) > 0:
-      result[section.alias] = pack(copies)
+      result[stageDictKey(ctx.dfSections, idx)] = pack(copies)
 
 let defaultShellJson* = `%*`(["/bin/sh", "-c"])
 
@@ -1429,6 +1650,7 @@ type
     injectAt*:            Option[int] ## next FROM byte offset; none appends
     chainRefs*:           seq[string] ## FROM operands from external root through selected stage
     rootImageSpan*:       Option[SourceInterval]
+    stageImageSpans*:     seq[Option[SourceInterval]] ## literal FROM operands in source order
     effectiveStageCount*: int ## stages through the selected target
 
 proc hasVariableSubstitution(tokens: seq[LineToken]): bool =
@@ -1762,6 +1984,7 @@ proc getFinalExecConfig*(contents: string, target = ""): tuple[
     selected           = StageExec()
     selectedAlias      = ""
     selectedInject     = none(int)
+    stageImageSpans: seq[Option[SourceInterval]]
     selectedStageCount = 0
     selectedFound      = false
     stageCount         = 0
@@ -1832,6 +2055,7 @@ proc getFinalExecConfig*(contents: string, target = ""): tuple[
                         some(item.startLine + 1))
       let flagPlatform = parse.declaredFromPlatform(item)
       let imageSpan = literalImageSpan(contents, offsets, parse, item, image)
+      stageImageSpans.add(imageSpan)
       if image == "":
         if not imageVariableDependent:
           errors.add("FROM image could not be evaluated")
@@ -1951,5 +2175,6 @@ proc getFinalExecConfig*(contents: string, target = ""): tuple[
     injectAt:            selectedInject,
     chainRefs:           selected.chain,
     rootImageSpan:       selected.rootImageSpan,
+    stageImageSpans:      stageImageSpans,
     effectiveStageCount: selectedStageCount,
   )), errors: errors, issue: none(ContainerfileIssue))

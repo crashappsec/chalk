@@ -87,7 +87,7 @@ proc projectPodmanMarkHistory*(extracted, current: ChalkDict): ChalkDict =
       continue
     result[key] = value
 
-proc registryPushReference(name: string): string =
+proc registryPushReference*(name: string): string =
   if name.startsWith("docker://"):
     return name["docker://".len .. ^1]
   if "://" in name:

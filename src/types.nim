@@ -310,6 +310,13 @@ type
     tokens*:             seq[TopLevelToken]
     errors*:             seq[string] # Not the only place errors live for now.
     inArgs*:             Table[string, string]
+    # Instructions after FROM see the base image's environment, which the
+    # parser cannot read (`ENV PATH=/x:$PATH`, `COPY . $HOME/app`). Values that
+    # do not select an image are evaluated in this scope without errors; ENV
+    # names whose value used it stay unknown for image-selecting expansions.
+    baseEnvScope*:       bool
+    sawBaseEnv*:         bool
+    baseDependentEnvs*:  HashSet[string]
 
   InfoBase* = ref object of RootRef
     error*:     string
@@ -345,11 +352,13 @@ type
   CopyInfo* = ref object of InfoBase
     flags*:  Table[string, DfFlag]
     frm*:    string
+    unknownFrom*: bool
     rawSrc*: seq[string]
     rawDst*: string
 
   RunInfo* = ref object of InfoBase
-    mounts*: seq[DfFlag]
+    mounts*: seq[string]
+    unknownMount*: bool
 
   UserInfo* = ref object of InfoBase
     str*: string
@@ -383,6 +392,9 @@ type
     mounts*:      seq[string]
     # a RUN --mount could not be evaluated, so its source is unknown
     unknownMount*: bool
+    # further registry digests of the pinned base image: a cached Podman image
+    # pulled through a manifest list carries both the list and platform digests
+    altDigests*:  seq[string]
     entrypoint*:  EntryPointInfo
     cmd*:         CmdInfo
     shell*:       ShellInfo

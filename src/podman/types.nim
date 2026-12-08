@@ -9,8 +9,10 @@ import std/[
   json,
   options,
   os,
+  tables,
+  strutils,
 ]
-import "../docker"/dockerfile
+import "../docker"/[dockerfile, ids]
 import "../types" as chalk_types
 import "./exec"
 import "./chalk_platform"
@@ -115,6 +117,12 @@ type
     target*:                string
     customerIidFile*:       string
     contextNames*:          seq[string]
+    buildArgs*:             OrderedTableRef[string, string]
+    extraContexts*:         OrderedTableRef[string, string]
+    cacheFrom*:             seq[string]
+    cacheTo*:               seq[string]
+    layers*:                Option[bool]
+    skipUnusedStages*:      Option[bool]
     pullPolicy*:            BasePullPolicy
     fileValueIndex*:        int
     fileEqualsPrefix*:      string
@@ -128,7 +136,11 @@ type
     startupPlan*:           Option[StartupPlan]
     sbom*:                  PodmanSbomNativeOutputs
     authfile*:              string
+    dockerConfig*:          string  ## global --config directory for registry lookup
     labelInstructions*:     seq[string]
+    policyRootImage*:       string  ## immutable root reference resolved by build policy
+    requiredPolicyBases*:     Table[int, string]  ## stages approved only by an enforcing digest rule
+    pinnedBaseDigests*:     Table[string, seq[string]]
 
   PodmanRoute* = object
     originalArgs*:     seq[string]
@@ -174,6 +186,17 @@ type
     signal*:          int
     forwardedSignal*: int
     timedOut*:        bool
+
+proc selectedBuildPlatform*(spec: PodmanBuildSpec): chalk_types.DockerPlatform =
+  if spec.requestedPlatform.isSome():
+    return parseDockerPlatform($spec.requestedPlatform.get())
+  if spec.buildArgs != nil:
+    let raw = spec.buildArgs.getOrDefault("TARGETPLATFORM").strip()
+    if raw != "":
+      let platform = parseDockerPlatform(raw)
+      if platform.isKnown():
+        return platform
+  return nil
 
 proc primaryTag*(spec: PodmanBuildSpec): string =
   if len(spec.tags) > 0:

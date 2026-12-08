@@ -137,3 +137,4 @@ jobs:
           python3 tests/integration/test_podman_controls.py "$PWD/chalk" .developer-diagnostics/podman-launch-diagnostic
           python3 tests/integration/test_podman_heredoc.py "$PWD/chalk"
           python3 tests/integration/test_podman_security.py "$PWD/chalk"
+          python3 tests/integration/test_podman_policy.py "$PWD/chalk"

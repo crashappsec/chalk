@@ -71,6 +71,41 @@ proc testLoad() =
   let named = PolicyInput(command: "build", contextDirs: @[dir], dockerfilePath: dockerfile)
   assertEq(named.mainContextDockerfile(dir), "")
 
+proc testContainerignorePrecedence() =
+  let dir = getTempDir() / "chalk_test_policy_containerignore"
+  removeDir(dir)
+  createDir(dir / "ctx")
+  defer: removeDir(dir)
+  let ctx = dir / "ctx"
+  let cf = ctx / "Containerfile.app"
+
+  # 4. Fallback to <dir>/.dockerignore when nothing else exists
+  writeFile(ctx / ".dockerignore", "from_root_dockerignore\n")
+  assertEq(ctx.dockerignorePath(cf, preferContainerignore = true), ctx / ".dockerignore")
+  assertEq(ctx.dockerignorePath(cf, preferContainerignore = false), ctx / ".dockerignore")
+
+  # 3. <dir>/.containerignore overrides <dir>/.dockerignore only for Podman
+  writeFile(ctx / ".containerignore", "from_root_containerignore\n")
+  assertEq(ctx.dockerignorePath(cf, preferContainerignore = true), ctx / ".containerignore")
+  assertEq(loadDockerignore(ctx, cf, preferContainerignore = true).patterns,
+           @["from_root_containerignore"])
+  assertEq(ctx.dockerignorePath(cf, preferContainerignore = false), ctx / ".dockerignore")
+
+  # 2. <Containerfile>.containerignore overrides <dir>/.containerignore for Podman, ignored by Docker
+  writeFile(cf & ".containerignore", "from_cf_containerignore\n")
+  assertEq(ctx.dockerignorePath(cf, preferContainerignore = true), cf & ".containerignore")
+  assertEq(loadDockerignore(ctx, cf, preferContainerignore = true).patterns,
+           @["from_cf_containerignore"])
+  assertEq(ctx.dockerignorePath(cf, preferContainerignore = false), ctx / ".dockerignore")
+
+  # 1. <Containerfile>.dockerignore wins over <Containerfile>.containerignore (Buildah 1.45.2 order)
+  writeFile(cf & ".dockerignore", "from_cf_dockerignore\n")
+  assertEq(ctx.dockerignorePath(cf, preferContainerignore = true), cf & ".dockerignore")
+  assertEq(loadDockerignore(ctx, cf, preferContainerignore = true).patterns,
+           @["from_cf_dockerignore"])
+  assertEq(ctx.dockerignorePath(cf, preferContainerignore = false), cf & ".dockerignore")
+
 testParse()
 testClean()
 testLoad()
+testContainerignorePrecedence()
