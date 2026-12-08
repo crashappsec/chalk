@@ -1057,15 +1057,15 @@ proc classifyPodmanArgs*(args: seq[string],
   )
 
 proc nativePolicyBuildArgs*(args: seq[string], spec: PodmanBuildSpec): Option[seq[string]] =
-  if spec.nativePolicyBases.len == 0:
+  if spec.requiredPolicyBases.len == 0:
     return some(args)
   # Podman --from only overrides the first FROM. Keep the original argument
   # order, including global flags, build aliases and the -- delimiter.
   let target = noticeTarget(args)
-  if spec.nativePolicyBases.len != 1 or 0 notin spec.nativePolicyBases or
+  if spec.requiredPolicyBases.len != 1 or 0 notin spec.requiredPolicyBases or
       target.isNone() or target.get().operation != poBuild:
     return none(seq[string])
-  let base = spec.nativePolicyBases[0]
+  let base = spec.requiredPolicyBases[0]
   if spec.extraContexts != nil and base in spec.extraContexts:
     return none(seq[string]) # Buildah substitutes named contexts after --from.
   var bound = args

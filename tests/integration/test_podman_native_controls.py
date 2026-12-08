@@ -217,6 +217,68 @@ def check_descendant_users(root, prefix, env, ledger):
             save()
 
 
+def check_policy_stage_bindings(root, env):
+    context = root / "policy-stages"
+    context.mkdir()
+    tag = "localhost/chalk-policy-builder:" + uuid.uuid4().hex
+    run([engine, "tag", DEFAULT_BASE_IMAGE, tag])
+    images.append(tag)
+    info = json.loads(run([engine, "image", "inspect", tag]).stdout)[0]
+    digests = {name.split("@")[1] for name in info["RepoDigests"]}
+    assert digests, info
+    digests.add(DEFAULT_BASE_IMAGE.split("@")[1])
+    allowed = ", ".join(f'("digest", "{digest}")' for digest in sorted(digests))
+    config = root / "digest-policy.c4m"
+    config.write_text(
+        'policy {\n  mode: "enforce"\n  on_error: "block"\n'
+        "  golden_images {\n    enabled: true\n"
+        f"    allowed: [{allowed}]\n  }}\n}}\n"
+    )
+    (context / "marker").write_text("approved builder\n")
+    (context / "Containerfile").write_text(
+        f"FROM {tag} AS builder\nCOPY marker /marker\n"
+        f"FROM {DEFAULT_BASE_IMAGE} AS final\nCOPY --from=builder /marker /marker\n"
+        'CMD ["/bin/cat", "/marker"]\n'
+    )
+    image = "localhost/chalk-policy-result:" + uuid.uuid4().hex
+    images.append(image)
+    derived = root / "policy.Containerfile"
+    run(
+        [
+            str(binary),
+            f"--config-file={config}",
+            "--use-embedded-config",
+            "--no-run-sbom-tools",
+            "--no-run-sast-tools",
+            "--skip-command-report",
+            "podman",
+            "build",
+            "--pull=never",
+            "--tag",
+            image,
+            str(context),
+        ],
+        env={**env, "PODMAN_NATIVE_CAPTURE_FILE": str(derived)},
+    )
+    assert derived.read_text().splitlines()[0] == f"FROM {info['Id']} AS builder"
+    marker = run(
+        [
+            engine,
+            "run",
+            "--rm",
+            "--network=none",
+            "--entrypoint",
+            "/bin/sh",
+            image,
+            "-ec",
+            "test -s /chalk.json && cat /marker",
+        ]
+    ).stdout
+    assert marker == "approved builder\n", marker
+    record["cases"].append({"name": "instrumented-builder-digest", "passed": True})
+    save()
+
+
 def check_image_labels(root: Path, binary: Path, env: dict[str, str], ledger: Path):
     context = root / "image-labels"
     context.mkdir()
@@ -357,9 +419,12 @@ try:
         proxy.mkdir()
         ledger = root / "engine.jsonl"
         (proxy / "podman").write_text(
-            f"#!{sys.executable}\nimport json,os,sys\n"
+            f"#!{sys.executable}\nimport json,os,shutil,sys\n"
             "with open(os.environ['PODMAN_NATIVE_CONTROL_LEDGER'], 'a') as out:\n"
             " out.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "capture = os.environ.get('PODMAN_NATIVE_CAPTURE_FILE')\n"
+            "if capture and sys.argv[1:2] == ['build'] and '--file' in sys.argv:\n"
+            " shutil.copyfile(sys.argv[sys.argv.index('--file') + 1], capture)\n"
             "os.execv(os.environ['PODMAN_NATIVE_CONTROL_ENGINE'], "
             "[os.environ['PODMAN_NATIVE_CONTROL_ENGINE'], *sys.argv[1:]])\n"
         )
@@ -584,6 +649,7 @@ try:
         check_reserved_paths(root, prefix, env, ledger)
         check_descendant_users(root, prefix, env, ledger)
         check_image_labels(root, binary, env, ledger)
+        check_policy_stage_bindings(root, env)
     record["passed"] = True
 finally:
     for container in containers:

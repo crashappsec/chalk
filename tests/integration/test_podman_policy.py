@@ -84,7 +84,9 @@ if missing_ref:
         print(f"Error: {missing_ref}: image not known", file=sys.stderr)
         sys.exit(125)
     if (argv[0] == "pull" and argv[-1] == missing_ref) or (
-        cmd[0] == "build" and f"--from={missing_ref}" in cmd
+        cmd[0] == "build" and (f"--from={missing_ref}" in cmd or
+        any(line.startswith("FROM ") and missing_ref in line.split()
+            for line in record.get("derived", "").splitlines()))
     ):
         print("error pulling image layer", file=sys.stderr)
         sys.exit(125)
@@ -1787,6 +1789,69 @@ def run_all() -> None:
                 assert result["returncode"] == 0 and len(builds) == 2, result
                 assert "derived" in builds[0] and "derived" not in builds[1], builds
                 assert f"--from={pinned}" in builds[1]["argv"], builds
+
+            if BINARY_IS_LINUX_ELF:
+                # The builder and assets stages are independent external bases.
+                # The selected release stage inherits runtime and precedes an
+                # unused stage with the same tag. Only evaluated operands move.
+                runtime = "registry.example/runtime@sha256:" + "c" * 64
+                runtime_cfg = remote_digest_cfg.replace(
+                    "allowed: [", f'allowed: [("digest", "{runtime}"), '
+                )
+                stages = (
+                    f"FROM {ref} AS builder\n"
+                    f"RUN echo {ref}\n"
+                    f"FROM --platform=linux/{BINARY_ARCH} {ref} AS assets\n"
+                    f"FROM {runtime} AS runtime\n"
+                    "FROM runtime AS release\n"
+                    "COPY --from=builder /tool /tool\n"
+                    "COPY --from=assets /data /data\n"
+                    'CMD ["/tool"]\n'
+                    f"FROM {ref} AS unused\n"
+                )
+                args = ["build", "--pull=missing", "--target=release", "__CTX__"]
+                for fail in (False, True):
+                    result = invoke(
+                        root,
+                        fake_dir,
+                        f"instrumented_builders_{fail}",
+                        args,
+                        runtime_cfg,
+                        containerfile=stages,
+                        extra_env=(
+                            {"PODMAN_POLICY_MISSING_LAYER_REF": pinned} if fail else {}
+                        ),
+                    )
+                    builds = build_calls(result)
+                    assert len(builds) == 1 and "derived" in builds[0], result
+                    derived = builds[0]["derived"]
+                    assert [
+                        line
+                        for line in derived.splitlines()
+                        if line.startswith("FROM ")
+                    ] == [
+                        f"FROM {pinned} AS builder",
+                        f"FROM --platform=linux/{BINARY_ARCH} {pinned} AS assets",
+                        "FROM " + "a" * 64 + " AS runtime",
+                        "FROM runtime AS release",
+                        f"FROM {ref} AS unused",
+                    ], derived
+                    assert f"RUN echo {ref}\n" in derived, derived
+                    assert "COPY --from=assets /data /data\n" in derived, derived
+                    assert result["returncode"] == (1 if fail else 0), result
+
+                dynamic = f"ARG TOOL={ref}\n" + stages.replace(
+                    f"FROM {ref} AS builder", "FROM $TOOL AS builder", 1
+                )
+                result = invoke(
+                    root,
+                    fake_dir,
+                    "unbound_builder_operand",
+                    args,
+                    runtime_cfg,
+                    containerfile=dynamic,
+                )
+                assert result["returncode"] == 1 and not build_calls(result), result
 
             # --from would replace the unused first stage, leaving the approved
             # second-stage root unbound. Refuse before executing the native build.

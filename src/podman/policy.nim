@@ -269,32 +269,29 @@ proc buildDigestPolicies(): Table[string, seq[AllowedImage]] =
   finally:
     selectPolicy(PolicyConfig())
 
-proc setNativePolicyBindings(spec: var podman_types.PodmanBuildSpec, ctx: DockerInvocation,
-                             policies: Table[string, seq[AllowedImage]]) =
+proc setRequiredPolicyBindings(spec: var podman_types.PodmanBuildSpec, ctx: DockerInvocation,
+                               resolvedBases: Table[int, string],
+                               policies: Table[string, seq[AllowedImage]]) =
   if ctx == nil or policyOutcome == nil or policyOutcome.mode != "enforce":
     return
-  let root = ctx.getBaseDockerSection()
   for evaluated in policyOutcome.policies:
     if evaluated.effectiveMode != "enforce" or "golden_images" notin evaluated.rules:
       continue
     if evaluated.id notin policies:
       continue
     let allowed = policies[evaluated.id]
-    for idx, section in ctx.dfSections:
-      let image = section.foundImage
-      let digest = section.image.digest
-      if digest == "" or image.isPinned():
-        continue
+    for idx, reference in resolvedBases:
+      let image = ctx.dfSections[idx].foundImage
+      let digest = ctx.dfSections[idx].image.digest
       try:
         # A matching glob approves the original name independently of its digest.
         if image.checkImage(@[], allowed).result == mrAllowed or
             image.checkImage(@[digest], allowed).result != mrAllowed:
           continue
       except CatchableError:
-        # If a matcher failed, retain the evaluated identity on fallback.
+        # If a matcher failed, retain the evaluated identity.
         discard
-      spec.nativePolicyBases[idx] =
-        if section == root: spec.policyRootImage else: section.image.asRepoDigest()
+      spec.requiredPolicyBases[idx] = reference
 
 proc localImagePlatform(exe: string, info: JsonNode,
                         requested: DockerPlatform): DockerPlatform =
@@ -376,7 +373,7 @@ proc pinPodmanBuildSectionBaseImages*(ctx: DockerInvocation,
                                      spec: var podman_types.PodmanBuildSpec,
                                      exe = "",
                                      allStages = false,
-                                     canInspectLocalStore = true) =
+                                     canInspectLocalStore = true): Table[int, string] {.discardable.} =
   if len(ctx.platforms) == 0:
     return
   let builtSections = ctx.builtDockerSections(allStages)
@@ -450,8 +447,9 @@ proc pinPodmanBuildSectionBaseImages*(ctx: DockerInvocation,
       if resolvedDigest != "":
         s.image.digest = resolvedDigest
         spec.pinnedBaseDigests[stageDictKey(ctx.dfSections, idx)] = resolvedDigest
+        result[idx] = if validConfigId(localImageId): localImageId else: s.image.asRepoDigest()
         if s == rootSection:
-          spec.policyRootImage = if validConfigId(localImageId): localImageId else: s.image.asRepoDigest()
+          spec.policyRootImage = result[idx]
 
 proc addPodmanSbomScannerRef*(input: var PolicyInput,
                               spec: podman_types.PodmanBuildSpec) =
@@ -575,13 +573,14 @@ proc evaluatePodmanBuildPolicies*(spec: var podman_types.PodmanBuildSpec,
   let digestPolicies = buildDigestPolicies()
   var capturedSpec = spec
   var policyCtx: DockerInvocation
+  var resolvedBases: Table[int, string]
   let collect = proc(): PolicyInput =
     if resolveErr != "":
       raise newException(ValueError, resolveErr)
     let ctx = newPodmanPolicyInvocation(capturedSpec, resolvedDfText, resolvedDfPath, target)
     if digestPolicies.len > 0:
-      ctx.pinPodmanBuildSectionBaseImages(capturedSpec, exe, allStages = allStages,
-                                          canInspectLocalStore = canInspectLocalStore)
+      resolvedBases = ctx.pinPodmanBuildSectionBaseImages(
+        capturedSpec, exe, allStages = allStages, canInspectLocalStore = canInspectLocalStore)
       policyCtx = ctx
     result = ctx.buildSubjects(allStages = allStages)
     if initErr != "":
@@ -605,7 +604,10 @@ proc evaluatePodmanBuildPolicies*(spec: var podman_types.PodmanBuildSpec,
   finally:
     spec.pinnedBaseDigests = capturedSpec.pinnedBaseDigests
     spec.policyRootImage = capturedSpec.policyRootImage
-  spec.setNativePolicyBindings(policyCtx, digestPolicies)
+  spec.setRequiredPolicyBindings(policyCtx, resolvedBases, digestPolicies)
+  if spec.requiredPolicyBases.len > 0:
+    # Stage indices must refer to the same Containerfile the policy evaluated.
+    spec.containerfileText = resolvedDfText
 
 proc normalizePodmanPushTargets*(route: podman_types.PodmanRoute): seq[string] =
   let rawTarget = route.destination.get(route.image)

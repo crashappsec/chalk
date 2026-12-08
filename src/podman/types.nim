@@ -138,7 +138,7 @@ type
     authfile*:              string
     labelInstructions*:     seq[string]
     policyRootImage*:       string  ## immutable root reference resolved by build policy
-    nativePolicyBases*:     Table[int, string]  ## stages approved only by an enforcing digest rule
+    requiredPolicyBases*:     Table[int, string]  ## stages approved only by an enforcing digest rule
     pinnedBaseDigests*:     TableRef[string, string]
 
   PodmanRoute* = object

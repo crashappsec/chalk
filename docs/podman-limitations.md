@@ -64,7 +64,9 @@ Docker, with the following contract and remaining limitations:
   only record registry digests when pinned in the Containerfile or resolved
   during build policy evaluation. For variant-specific cached images, Chalk uses
   Podman’s local-only platform lookup to verify the inspected image ID.
-  When an enforcing golden-image rule requires a digest, a native retry or
+  Instrumented builds bind each stage whose approval depends on a digest to
+  its approved image. If Chalk cannot locate a required operand exactly, it
+  declines instrumentation. When enforcement requires a digest, a native retry or
   passthrough uses `--from` to preserve the approved identity of the first
   stage. Chalk stops the fallback if any later stage needs a binding or
   if a named build context would replace the approved image.

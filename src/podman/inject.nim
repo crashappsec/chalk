@@ -192,7 +192,7 @@ proc resolvePodmanInputs*(spec: podman_types.PodmanBuildSpec,
 
   var text: string
   try:
-    text = readFile(containerfile)
+    text = if spec.requiredPolicyBases.len > 0: spec.containerfileText else: readFile(containerfile)
   except:
     return refusedInput(psrContainerfileUnreadable)
 
@@ -292,46 +292,53 @@ proc derivedContainerfile(spec: podman_types.PodmanBuildSpec,
   if not binding.validBinding():
     return none(string)
 
-  let blockText = chalkInstructionBlock(spec, contextName)
-  var derived: string
-  if spec.startup.injectAt.isNone():
-    derived = spec.containerfileText
-    if len(derived) == 0 or derived[^1] != '\n':
-      derived.add('\n')
-    derived.add(blockText)
-  else:
-    let offset = spec.startup.injectAt.get()
-    if offset < 0 or offset > len(spec.containerfileText):
-      return none(string)
-    let suffix =
-      if offset < len(spec.containerfileText):
-        spec.containerfileText[offset .. ^1]
-      else:
-        ""
-    derived = spec.containerfileText[0 ..< offset] & blockText & suffix
-
-  case binding.kind
-  of bbScratch:
-    if spec.startup.rootImage != "scratch":
-      return none(string)
-  of bbConfigId, bbRegistryDigest:
-    if spec.startup.rootImage == "scratch" or
-        spec.startup.rootImageSpan.isNone():
-      return none(string)
-    let span = spec.startup.rootImageSpan.get()
-    if span.start < 0 or span.stop <= span.start or
-        span.stop > len(spec.containerfileText) or
-        spec.containerfileText[span.start ..< span.stop] !=
-          spec.startup.rootImage or
-        (spec.startup.injectAt.isSome() and
-         span.stop > spec.startup.injectAt.get()):
-      return none(string)
-    let suffix =
-      if span.stop < len(derived): derived[span.stop .. ^1]
-      else: ""
-    derived = derived[0 ..< span.start] & binding.operand() & suffix
-  of bbUnbound:
+  let
+    source = spec.containerfileText
+    startup = spec.startup
+    insertAt = startup.injectAt.get(source.len)
+  if insertAt < 0 or insertAt > source.len or
+      (binding.kind == bbScratch) != (startup.rootImage == "scratch"):
     return none(string)
+
+  # Copy the original bytes once. Stage positions always refer to the input,
+  # even when several replacements change length before the injection point.
+  var derived: string
+  var cursor = 0
+  var boundStages = 0
+  var boundRoot = false
+  for idx, imageSpan in startup.stageImageSpans:
+    let
+      isRequired = idx in spec.requiredPolicyBases
+      isRoot = binding.kind != bbScratch and imageSpan.isSome() and
+               imageSpan == startup.rootImageSpan
+    if not isRequired and not isRoot:
+      continue
+    if idx >= startup.effectiveStageCount or imageSpan.isNone():
+      return none(string)
+    let span = imageSpan.get()
+    if span.start < cursor or span.stop <= span.start or span.stop > insertAt:
+      return none(string)
+    let operand = if isRoot: binding.operand() else: spec.requiredPolicyBases[idx]
+    if operand == "" or operand in spec.contextNames or operand in startup.stageAliases:
+      return none(string)
+    if isRoot:
+      if source[span.start ..< span.stop] != startup.rootImage:
+        return none(string)
+      boundRoot = true
+    if isRequired:
+      inc boundStages
+    derived.add(source[cursor ..< span.start])
+    derived.add(operand)
+    cursor = span.stop
+  if boundStages != spec.requiredPolicyBases.len or
+      (binding.kind != bbScratch and not boundRoot):
+    return none(string)
+
+  derived.add(source[cursor ..< insertAt])
+  if startup.injectAt.isNone() and (derived.len == 0 or derived[^1] != '\n'):
+    derived.add('\n')
+  derived.add(chalkInstructionBlock(spec, contextName))
+  derived.add(source[insertAt ..< source.len])
   return some(derived)
 
 proc externalPodmanTempBase(contextPath: string): Option[string] =

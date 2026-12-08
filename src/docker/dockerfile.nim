@@ -1541,6 +1541,7 @@ type
     injectAt*:            Option[int] ## next FROM byte offset; none appends
     chainRefs*:           seq[string] ## FROM operands from external root through selected stage
     rootImageSpan*:       Option[SourceInterval]
+    stageImageSpans*:     seq[Option[SourceInterval]] ## literal FROM operands in source order
     effectiveStageCount*: int ## stages through the selected target
 
 proc hasVariableSubstitution(tokens: seq[LineToken]): bool =
@@ -1874,6 +1875,7 @@ proc getFinalExecConfig*(contents: string, target = ""): tuple[
     selected           = StageExec()
     selectedAlias      = ""
     selectedInject     = none(int)
+    stageImageSpans: seq[Option[SourceInterval]]
     selectedStageCount = 0
     selectedFound      = false
     stageCount         = 0
@@ -1944,6 +1946,7 @@ proc getFinalExecConfig*(contents: string, target = ""): tuple[
                         some(item.startLine + 1))
       let flagPlatform = parse.declaredFromPlatform(item)
       let imageSpan = literalImageSpan(contents, offsets, parse, item, image)
+      stageImageSpans.add(imageSpan)
       if image == "":
         if not imageVariableDependent:
           errors.add("FROM image could not be evaluated")
@@ -2063,5 +2066,6 @@ proc getFinalExecConfig*(contents: string, target = ""): tuple[
     injectAt:            selectedInject,
     chainRefs:           selected.chain,
     rootImageSpan:       selected.rootImageSpan,
+    stageImageSpans:      stageImageSpans,
     effectiveStageCount: selectedStageCount,
   )), errors: errors, issue: none(ContainerfileIssue))
