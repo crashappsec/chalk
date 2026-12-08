@@ -352,12 +352,24 @@ def run_all() -> None:
         fake_dir = make_fake_podman(root)
 
         # A namespace named "build" is an operand, even when policy is enabled.
-        listed = invoke(root, fake_dir, "namespace_list", ["--namespace", "build", "ps"], golden_policy())
+        listed = invoke(
+            root,
+            fake_dir,
+            "namespace_list",
+            ["--namespace", "build", "ps"],
+            golden_policy(),
+        )
         assert listed["returncode"] == 0 and not policy_results(listed), listed
-        assert any(c["argv"] == ["--namespace", "build", "ps"] for c in listed["calls"]), listed
+        assert any(
+            c["argv"] == ["--namespace", "build", "ps"] for c in listed["calls"]
+        ), listed
 
         unresolved = invoke(
-            root, fake_dir, "unresolved_copy", ["build", "__CTX__"], golden_policy(),
+            root,
+            fake_dir,
+            "unresolved_copy",
+            ["build", "__CTX__"],
+            golden_policy(),
             containerfile="FROM alpine:3.20\nENV TOOLS=$BASE_TOOLS\nCOPY --from=$TOOLS /bin/tool /bin/tool\n",
         )
         assert unresolved["returncode"] == 1 and not build_calls(unresolved), unresolved
@@ -1179,8 +1191,12 @@ def run_all() -> None:
         if BINARY_IS_LINUX_ELF:
             mark = build_calls(res_digest_ok)[0]["chalk_json"]
             pushed = invoke(
-                root, fake_dir, "push_verified_alternate_digest",
-                ["push", "local/app:1"], digest_allow_cfg, scan_mark=mark,
+                root,
+                fake_dir,
+                "push_verified_alternate_digest",
+                ["push", "local/app:1"],
+                digest_allow_cfg,
+                scan_mark=mark,
             )
             assert pushed["returncode"] == 0 and len(push_calls(pushed)) == 1, pushed
             assert policy_results(pushed)[0]["result"] == "pass", pushed
@@ -1685,11 +1701,14 @@ def run_all() -> None:
             config_dir = root / "team-docker-config"
             config_dir.mkdir()
             credential = base64.b64encode(b"fixture:team").decode()
-            (config_dir / "config.json").write_text(json.dumps({
-                "auths": {f"127.0.0.1:{port}": {"auth": credential}}
-            }), encoding="utf-8")
+            (config_dir / "config.json").write_text(
+                json.dumps({"auths": {f"127.0.0.1:{port}": {"auth": credential}}}),
+                encoding="utf-8",
+            )
             configured = invoke(
-                root, fake_dir, "global_config_registry_auth",
+                root,
+                fake_dir,
+                "global_config_registry_auth",
                 [f"--config={config_dir}", "build", "--pull=always", "__CTX__"],
                 digest_allow_cfg.replace("b" * 64, remote_digest),
                 containerfile=f"FROM {ref}\n",
