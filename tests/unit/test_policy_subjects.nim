@@ -150,6 +150,45 @@ proc mark(ctx: DockerInvocation): ChalkObj =
   data["DOCKER_ADDITIONAL_CONTEXTS"] = pack(contexts)
   extracted(pack(data).boxToJson())
 
+proc testMountSourceScope() =
+  for mount in ["type=cache,target=/go/pkg/mod", "type=cache,target=$HOME/.cache",
+                "type=cache,target=${GOPATH}/pkg/mod",
+                "type=secret,id=npmrc,target=$HOME/.npmrc", "type=secret,id=$SECRET_ID",
+                "type=bind,source=$HOME,dst=$TARGET", "from=", "from=$EMPTY"]:
+    let ctx = invocation("FROM busybox AS unused\nFROM golang:1.23\nARG EMPTY=\nRUN --mount=" &
+                         mount & " true\n")
+    for input in [ctx.buildSubjects(), ctx.mark().pushInput("test")]:
+      doAssert input.errors.len == 0 and input.repos() == @["from:golang"], mount
+  let known = invocation("FROM golang AS parent\nARG TOOLS=busybox\nFROM parent\n" &
+                         "RUN --mount=target=\"$HOME/a b\",from=$TOOLS true\n" &
+                         "RUN --mount=type=cache,target=/tmp true --mount=from=ignored\n")
+  for input in [known.buildSubjects(), known.mark().pushInput("test")]:
+    doAssert input.errors.len == 0 and "mount_from:busybox" in input.repos()
+    doAssert "mount_from:ignored" notin input.repos()
+  let stage = invocation("FROM busybox AS tools\nFROM nginx AS unused\nFROM alpine\n" &
+                         "RUN --mount=target=$HOME,from=tools true\n")
+  for input in [stage.buildSubjects(), stage.mark().pushInput("test")]:
+    doAssert input.errors.len == 0 and input.repos() == @["from:busybox", "from:alpine"]
+  for source in ["$TOOLS", "tools:${TOOLS}", "${BASE_TOOLS:-busybox}", "${BROKEN",
+                 "${BROKEN,other}"]:
+    let ctx = invocation("FROM alpine AS release\nENV TOOLS=$BASE_TOOLS\n" &
+                         "RUN --mount=from=" & source & ",target=$HOME/bin --mount=from=nginx true\n" &
+                         "ENV TOOLS=busybox\nFROM scratch AS later\n", target = "release")
+    for input in [ctx.buildSubjects(), ctx.mark().pushInput("test")]:
+      doAssert input.errors.len == 1, source
+      doAssert input.errors[0].reason == "cannot determine the source of a RUN --mount in stage: release", source
+      doAssert input.repos() == @["from:alpine", "mount_from:nginx"], source
+  let replaced = invocation("FROM alpine AS base\nRUN --mount=from=$TOOLS true\nFROM base\n",
+                            {"base": "docker-image://busybox:1"})
+  let unbuilt = invocation("FROM alpine AS base\nRUN --mount=from=$TOOLS true\nFROM busybox\n")
+  let later = invocation("FROM busybox AS prod\nFROM alpine\nRUN --mount=from=$TOOLS true\n",
+                         target = "prod")
+  for ctx in [replaced, unbuilt, later]:
+    for input in [ctx.buildSubjects(), ctx.mark().pushInput("test")]:
+      doAssert input.errors.len == 0 and input.subjects.len > 0
+      for subject in input.subjects:
+        doAssert subject.source == "from" and subject.image.repo == "busybox"
+
 proc testCopySourceScope() =
   for source in ["$TOOLS", "example.test/tools:${TOOLS}", "${BASE_TOOLS:-busybox}"]:
     let ctx = invocation("FROM alpine AS parent\nENV TOOLS=$INHERITED\n" &
@@ -239,6 +278,7 @@ testOnlyBuiltStagesAreChecked()
 testStageOverriddenByContext()
 testUnresolvedContextsDoNotRaise()
 testMountedImages()
+testMountSourceScope()
 testCopySourceScope()
 testPushMatchesBuild()
 testPushChecksMountedImages()

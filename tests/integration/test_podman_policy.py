@@ -376,6 +376,41 @@ def run_all() -> None:
         assert policy_results(unresolved)[0]["result"] == "blocked", unresolved
         assert "COPY --from" in unresolved["summary"], unresolved
 
+        cached = invoke(
+            root,
+            fake_dir,
+            "cache_target_uses_base_env",
+            ["--context=default", "-D", "build", "__CTX__"],
+            golden_policy(),
+            containerfile="FROM alpine:3.20\nRUN --mount=type=cache,target=$HOME/.cache true\n",
+        )
+        assert cached["returncode"] == 0 and len(build_calls(cached)) == 1, cached
+        assert policy_results(cached)[0]["result"] == "pass", cached
+
+        if BINARY_IS_LINUX_ELF:
+            audited = invoke(
+                root,
+                fake_dir,
+                "audit_unknown_mount",
+                ["build", "__CTX__"],
+                golden_policy(mode="audit", on_error="allow"),
+                containerfile="FROM alpine:3.20\nENV TOOLS=$BASE_TOOLS\nRUN --mount=from=$TOOLS,target=/t true\n",
+            )
+            assert (
+                audited["returncode"] == 0 and "RUN --mount" in audited["summary"]
+            ), audited
+            pushed = invoke(
+                root,
+                fake_dir,
+                "push_unknown_mount",
+                ["push", "local/app:1"],
+                golden_policy(),
+                scan_mark=build_calls(audited)[0]["chalk_json"],
+            )
+            assert pushed["returncode"] == 1 and not push_calls(pushed), pushed
+            assert policy_results(pushed)[0]["result"] == "blocked", pushed
+            assert "RUN --mount" in pushed["summary"], pushed
+
         # 1. Observe (audit) mode violation: emits policy report + summary, exits 0, runs podman build
         res = invoke(
             root,

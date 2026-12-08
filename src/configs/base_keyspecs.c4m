@@ -2730,9 +2730,9 @@ keyspec DOCKER_COPY_IMAGES {
     system:   false
     since:    "0.4.9"
     doc:      """
-All images used in the Dockerfile `COPY --from` directives for all its sections.
-All `COPY` statements are grouped by the Dockerfile target/section. An entry with
-`unknown_from: true` records a source that could not be resolved.
+Images used by `COPY --from` and `RUN --mount=from`, grouped by Dockerfile
+stage. An entry with `unknown_from: true` records an unresolved source.
+A `RUN --mount` entry also carries `mount: true`.
 
 * `from` - name as `COPY` references image. Can be either base image or Dockerfile target/section name
 * `uri` - full name as its referenced in Dockerfile

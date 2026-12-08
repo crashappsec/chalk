@@ -137,7 +137,7 @@ proc isFalseHelpFlag(cur: string): bool =
   return false
 
 proc commandHelp(args: seq[string], start: int,
-                 operation: PodmanOperation): bool
+                 operation: PodmanOperation, leadingHelp: bool): bool
 
 proc rememberLeadingFlag(target: var Option[SafeFlagName], raw: string) =
   if target.isNone():
@@ -155,24 +155,57 @@ proc isStoreOrRemoteFlag(cur: string): bool =
       return true
   return false
 
-proc skipGlobalFlags(args: seq[string], i: var int,
+proc splitRootCluster(flag: string): seq[string] =
+  ## A short value flag consumes the rest of the token, including any 'h'.
+  if flag.len < 3 or flag[1] notin {'D', 'h', 'r', 'v'} or flag[2] == '=':
+    return
+  var i = 1
+  while i < flag.len:
+    if flag[i] notin {'D', 'h', 'r', 'v', 'H', 'c'}:
+      return @[]
+    if flag[i] in {'H', 'c'} or
+        (i < flag.high and flag[i + 1] == '='):
+      result.add("-" & flag[i .. ^1])
+      break
+    result.add("-" & $flag[i])
+    inc i
+
+proc skipGlobalFlags(args: var seq[string], i: var int,
                      leadingFlag: var Option[SafeFlagName],
-                     canLocalPushScan: var bool, dockerConfig: var string): bool =
+                     canLocalPushScan, leadingHelp: var bool, dockerConfig: var string,
+                     policyGlobals: bool): bool =
   ## Consume documented Podman global/persistent flags starting at `args[i]`.
-  ## Returns `false` if genuine help/version, `--`, or an unknown flag is seen.
+  ## Stop at version requests, `--`, unknown flags or missing operands.
   while i < len(args) and args[i].startsWith("-") and args[i] != "-":
+    if policyGlobals:
+      let cluster = splitRootCluster(args[i])
+      if cluster.len > 1:
+        args[i .. i] = cluster
     let cur = args[i]
-    if isTrueBoolFlag(cur, "-h") or isTrueBoolFlag(cur, "--help") or
-        isTrueBoolFlag(cur, "-v") or isTrueBoolFlag(cur, "--version"):
+    if cur == "-h" or cur.startsWith("-h=") or cur == "--help" or cur.startsWith("--help="):
+      leadingHelp = not isFalseHelpFlag(cur)
+      leadingFlag.rememberLeadingFlag(cur)
+      inc i
+      continue
+    if isTrueBoolFlag(cur, "-v") or isTrueBoolFlag(cur, "--version"):
       return false
     if isFalseHelpOrVersionFlag(cur):
-      # Cobra/pflag treats -h=false / --help=false / -v=false / --version=false
-      # as disabling help/version and proceeds to execute the subcommand.
       leadingFlag.rememberLeadingFlag(cur)
       i += 1
       continue
     if cur == "--":
       return false
+    if policyGlobals:
+      if cur == "--context=default" or
+          (cur == "--context" and i + 1 < args.len and args[i + 1] == "default"):
+        # A non-default context selects a configured Podman connection.
+        leadingFlag.rememberLeadingFlag(cur)
+        i += (if cur == "--context": 2 else: 1)
+        continue
+      if cur == "-D" or cur.startsWith("-D=") or cur == "--debug" or cur.startsWith("--debug="):
+        leadingFlag.rememberLeadingFlag(cur)
+        inc i
+        continue
     var matched = false
     for flag in podmanGlobalBooleanFlags:
       if cur == flag or cur.startsWith(flag & "="):
@@ -248,16 +281,16 @@ proc hiddenFlagNeedsOperand(flag: string): Option[bool] =
     return some(false)
   return none(bool)
 
-proc skipLeadingFlags(args: seq[string], i: var int,
+proc skipLeadingFlags(args: var seq[string], i: var int,
                       leadingFlag: var Option[SafeFlagName],
                       unknownFlag: var Option[SafeFlagName],
-                      canLocalPushScan: var bool,
-                      dockerConfig: var string, stepOverUnknown: bool): bool =
+                      canLocalPushScan, leadingHelp: var bool,
+                      dockerConfig: var string, stepOverUnknown, policyGlobals: bool): bool =
   ## skipGlobalFlags, optionally stepping over flags Chalk does not know
   ## (hidden ones such as `--context`, or newer Podman releases) so policy can
   ## still recognize the build or push they precede.
   while true:
-    if skipGlobalFlags(args, i, leadingFlag, canLocalPushScan, dockerConfig):
+    if skipGlobalFlags(args, i, leadingFlag, canLocalPushScan, leadingHelp, dockerConfig, policyGlobals):
       return true
     if not stepOverUnknown or not isUnknownGlobalFlag(args[i]):
       return false
@@ -279,9 +312,11 @@ proc skipLeadingFlags(args: seq[string], i: var int,
         not args[i].startsWith("-") and args[i] notin podmanCommandNames:
       i += 1
 
-proc noticeTarget(args: seq[string],
-                  stepOverUnknown = false): Option[NoticeTarget] =
+proc noticeTarget(originalArgs: seq[string],
+                  stepOverUnknown = false, policyGlobals = false): Option[NoticeTarget] =
   var
+    args             = originalArgs
+    leadingHelp      = false
     i                = 0
     leadingFlag      = none(SafeFlagName)
     unknownFlag      = none(SafeFlagName)
@@ -289,8 +324,8 @@ proc noticeTarget(args: seq[string],
     isFarm           = false
     dockerConfig     = ""
   template skipFlags(j: untyped): bool =
-    skipLeadingFlags(args, j, leadingFlag, unknownFlag, canLocalPushScan,
-                     dockerConfig, stepOverUnknown)
+    skipLeadingFlags(args, j, leadingFlag, unknownFlag, canLocalPushScan, leadingHelp,
+                     dockerConfig, stepOverUnknown, policyGlobals or stepOverUnknown)
   if not skipFlags(i):
     return none(NoticeTarget)
 
@@ -329,13 +364,13 @@ proc noticeTarget(args: seq[string],
   else:
     return none(NoticeTarget)
 
-  if commandHelp(args, argStart, operation.get()):
+  if commandHelp(args, argStart, operation.get(), leadingHelp):
     return none(NoticeTarget)
   return some(NoticeTarget(
     operation:        operation.get(),
     leadingFlag:      leadingFlag,
     unknownFlag:      unknownFlag,
-    argStart:         argStart,
+    argStart:         argStart - (args.len - originalArgs.len),
     canLocalPushScan: canLocalPushScan,
     isFarm:           isFarm,
     dockerConfig:     dockerConfig,
@@ -779,14 +814,17 @@ proc subcommandFlagKind(flag: string, operation: PodmanOperation): SubcommandFla
   return sfkUnknown
 
 proc commandHelp(args: seq[string], start: int,
-                 operation: PodmanOperation): bool =
+                 operation: PodmanOperation, leadingHelp: bool): bool =
+  result = leadingHelp
   var i = start
   while i < len(args):
     let cur = args[i]
     if cur == "--":
-      return false
+      break
     if isTrueBoolFlag(cur, "-h") or isTrueBoolFlag(cur, "--help"):
-      return true
+      result = true
+    elif isFalseHelpFlag(cur):
+      result = false
     if cur.startsWith("-") and cur != "-" and '=' notin cur:
       case subcommandFlagKind(cur, operation)
       of sfkValue:
@@ -806,7 +844,6 @@ proc commandHelp(args: seq[string], start: int,
           i += 2
           continue
     i += 1
-  return false
 
 proc canonicalTransferFlag(spec: TransferFlagSpec): string =
   for name in spec.names:
@@ -1185,7 +1222,7 @@ proc nativePolicyBuildArgs*(args: seq[string], spec: PodmanBuildSpec): Option[se
     return some(args)
   # Podman --from only overrides the first FROM. Keep the original argument
   # order, including global flags, build aliases and the -- delimiter.
-  let target = noticeTarget(args)
+  let target = noticeTarget(args, policyGlobals = true)
   if spec.requiredPolicyBases.len != 1 or 0 notin spec.requiredPolicyBases or
       target.isNone() or target.get().operation != poBuild:
     return none(seq[string])
@@ -1207,7 +1244,7 @@ proc classifyPodmanPolicySubcommand*(args: seq[string]): tuple[
   ## strip the prefix and classify the inner `build` or `push` subcommand so
   ## policy evaluation inspects real subjects and registry targets instead of
   ## falling back to a generic collection error.
-  let targetOpt = noticeTarget(args)
+  let targetOpt = noticeTarget(args, policyGlobals = true)
   if targetOpt.isNone():
     return (none(PodmanRoute), false)
   let target = targetOpt.get()

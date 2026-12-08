@@ -10,7 +10,9 @@
 import std/[
   algorithm,
   options,
+  parsecsv,
   sequtils,
+  streams,
   strutils,
   tables,
   unicode,
@@ -590,38 +592,70 @@ proc parseAddOrCopy[T: InfoBase](ctx: DockerParse, t: DockerCommand): T =
   if len(errs) != 0:
     result.error = errs.join("\n")
 
-proc mountSource(mount: string): string =
-  ## https://docs.docker.com/reference/dockerfile/#run---mount
-  for field in mount.split(','):
-    let parts = field.split('=', maxsplit = 1)
-    if len(parts) == 2 and strutils.strip(parts[0]).toLowerAscii() == "from":
-      return strutils.strip(strutils.strip(parts[1]), chars = {'"', '\''})
-  return ""
+iterator runFlags(line: string, escape: char): string =
+  ## Dockerfile builder flags are unquoted before their CSV values are parsed.
+  var i = 0
+  while i < line.len:
+    while i < line.len and line[i] in Whitespace:
+      inc i
+    if not line.continuesWith("--", i):
+      break
+    var word = ""
+    var quote = '\0'
+    while i < line.len:
+      let c = line[i]
+      inc i
+      if c == escape and i < line.len:
+        word.add(line[i])
+        inc i
+      elif quote == '\0' and c in Whitespace:
+        break
+      elif c == quote:
+        quote = '\0'
+      elif quote == '\0' and c in {'"', '\''}:
+        quote = c
+      else:
+        word.add(c)
+    if word == "--":
+      break
+    yield word
 
 proc parseRun(ctx: DockerParse, t: DockerCommand): RunInfo =
-  ## only --mount flags are kept as they can depend on other stages;
-  ## the shell command after them is not lexed
   result = RunInfo(startLine: t.startLine, endLine: t.endLine)
-  for word in strutils.splitWhitespace(t.rawArg):
-    if not word.startsWith("--"):
-      break
-    if not word.startsWith("--mount="):
+  const prefix = "--mount="
+  for word in runFlags(t.rawArg, char(ctx.currentEscape)):
+    if not word.startsWith(prefix):
       continue
+    var csv: CsvParser
+    csv.open(newStringStream(word[prefix.len .. ^1]), "RUN --mount")
     try:
-      let toks = ctx.lexSubableLine(t, word)
-      var i    = 0
-      let flag = ctx.parseOneFlag(toks, i)
-      if flag.isNone() or i != len(toks):
-        result.error = "could not parse " & word
-      else:
-        var errors: seq[string]
-        let source = mountSource(ctx.evalFlag(flag.get(), errors))
-        if errors.len > 0:
+      if not csv.readRow():
+        result.error = "missing value for --mount"
+      # Buildah expands the whole flag first (imagebuilder/dispatchers.go).
+      # Policy considers explicit source fields and leaves base-controlled paths alone.
+      for field in csv.row:
+        let sub = field.rfind("${")
+        if sub >= 0 and field.find('}', sub + 2) < 0:
           result.unknownMount = true
-        elif source != "":
-          result.mounts.add(source)
-    except:
-      result.error = "could not parse " & word & ": " & getCurrentExceptionMsg()
+          continue
+        let parts = field.split('=', maxsplit = 1)
+        if strutils.strip(parts[0]).toLowerAscii() != "from":
+          continue
+        if parts.len == 1:
+          result.unknownMount = true
+          continue
+        var errors: seq[string]
+        ctx.inBaseEnvScope:
+          let toks = ctx.lexSubableLine(t, strutils.strip(parts[1]))
+          let source = ctx.evalSubstitutions(toks, errors)
+          if ctx.sawBaseEnv or errors.len > 0:
+            result.unknownMount = true
+          elif source != "":
+            result.mounts.add(source)
+    except CatchableError:
+      result.error = "could not parse RUN --mount: " & getCurrentExceptionMsg()
+    finally:
+      csv.close()
 
 proc parseFrom(ctx: DockerParse, t: DockerCommand): FromInfo =
   let toks = ctx.lexSubableLine(t, t.rawArg)
@@ -1561,6 +1595,11 @@ proc formatCopyImages*(ctx: DockerInvocation): ChalkDict =
       let item = ctx.formatCopyImage(copy.frm)
       item["src"]  = pack(copy.rawSrc)
       item["dest"] = pack(copy.rawDst)
+      copies.add(item)
+    if section.unknownMount:
+      let item = ChalkDict()
+      item["unknown_from"] = pack(true)
+      item["mount"] = pack(true)
       copies.add(item)
     for frm in section.mounts:
       if not ctx.copiesFromImage(frm):

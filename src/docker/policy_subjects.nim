@@ -315,8 +315,11 @@ proc pushSubjects*(chalk: ChalkObj): PolicyInput =
         continue
       for item in metadataList(items):
         let fields = metadataTable(item)
+        let mount = metadataBool(fields.getOrDefault("mount", pack(false)))
         if metadataBool(fields.getOrDefault("unknown_from", pack(false))):
-          result.errors.add(collectionError("cannot determine the source of a COPY --from in stage: " & alias))
+          let instruction = if mount: "RUN --mount" else: "COPY --from"
+          result.errors.add(collectionError("cannot determine the source of a " & instruction &
+                                            " in stage: " & alias))
           continue
         let frm = metadataString(fields.getOrDefault("from", pack("")))
         let uri = metadataString(fields.getOrDefault("uri", pack("")))
@@ -338,9 +341,7 @@ proc pushSubjects*(chalk: ChalkObj): PolicyInput =
         let image = parseImage(uri, defaultTag = "")
         var digests: seq[string]
         digests.addDigest(image.digest)
-        let source =
-          if metadataBool(fields.getOrDefault("mount", pack(false))): "mount_from"
-          else: "copy_from"
+        let source = if mount: "mount_from" else: "copy_from"
         result.subjects.add(PolicySubject(image: image, raw: uri, digests: digests,
                                           stage: alias, source: source))
 

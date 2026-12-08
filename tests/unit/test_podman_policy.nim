@@ -1019,11 +1019,10 @@ proc testPr825ReviewFollowups() =
   #    build or push behind them routes to policy.on_error.
   doAssert classifyPodmanArgs(@["--context", "default", "build", "."]).skip.isNone()
   for (args, op, flag) in [
-    (@["--context", "default", "build", "."], poBuild, "--context"),
     (@["--namespace", "run", "image", "push", "sample"], poPush, "--namespace"),
     (@["--context", "build", "push", "sample"], poPush, "--context"),
     (@["-Hremote", "--debug", "build", "."], poBuild, "-H"),
-    (@["-Dc", "run", "build", "."], poBuild, "-D"),
+    (@["-DHhelp", "build", "."], poBuild, "-H"),
     (@["--network-backend=netavark", "--log-level=debug", "build", "."], poBuild,
      "--network-backend"),
     (@["--log-level=debug", "--unknown-bool", "image", "push", "x"], poPush, "--unknown-bool"),
@@ -1044,8 +1043,24 @@ proc testPr825ReviewFollowups() =
     @["--unknown", "value", "ps"],
     @["--unknown", "value", "other", "build", "."],
     @["--context", "default", "build", "--help"],
+    @["-Dh", "build", "."],
+    @["-rh", "build", "."],
+    @["-Dv", "build", "."],
   ]:
     doAssert classifyPodmanArgs(args, stepOverUnknownGlobals = true).skip.isNone(), $args
+
+  for args in [
+    @["--context", "default", "build", "."], @["--context=default", "build", "."],
+    @["--debug", "build", "."], @["-D", "build", "."],
+    @["-Dh=false", "build", "."], @["-Dh", "build", "--help=false", "."],
+  ]:
+    let sub = classifyPodmanPolicySubcommand(args)
+    doAssert sub.route.isSome() and sub.route.get().kind == prInstrument, $args
+    doAssert sub.canLocalPushScan, $args
+  for args in [@["-Dch", "push", "sample"], @["-Dc", "run", "push", "sample"]]:
+    let sub = classifyPodmanPolicySubcommand(args)
+    doAssert sub.route.isSome() and sub.route.get().kind == prPush, $args
+    doAssert not sub.canLocalPushScan, $args
 
   # 2. ENV and COPY may use the base image's environment; image selection may not.
   putEnv("CHALK_PR825_HOST", "/host")
