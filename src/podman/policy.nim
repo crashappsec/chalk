@@ -181,13 +181,14 @@ proc effectivePodmanLayers*(spec: podman_types.PodmanBuildSpec): bool =
     return true
   return true
 
-proc resolvePodmanAuthFiles*(authFile = ""): seq[string] =
+proc resolvePodmanAuthFiles*(authFile = "", dockerConfigDir = ""): seq[string] =
   ## Resolve Podman's registry auth files in containers/image search order:
   ## explicit `--authfile` or `REGISTRY_AUTH_FILE` are exclusive; otherwise
   ## `$XDG_RUNTIME_DIR/containers/auth.json` (or
   ## `/run/containers/<uid>/auth.json` when `XDG_RUNTIME_DIR` is unset on
   ## POSIX), `${XDG_CONFIG_HOME:-$HOME/.config}/containers/auth.json`,
   ## `${DOCKER_CONFIG:-$HOME/.docker}/config.json`, then `$HOME/.dockercfg`.
+  ## A nonempty global `--config` overrides DOCKER_CONFIG for this command.
   ## https://github.com/containers/container-libs/blob/image/v5.42.1/image/pkg/docker/config/config.go#L143-L172
   if authFile != "":
     return @[authFile]
@@ -216,7 +217,7 @@ proc resolvePodmanAuthFiles*(authFile = ""): seq[string] =
       result.add(configAuth)
   let
     home         = getEnv("HOME")
-    dockerConfig = getEnv("DOCKER_CONFIG")
+    dockerConfig = if dockerConfigDir != "": dockerConfigDir else: getEnv("DOCKER_CONFIG")
   var dockerFiles: seq[string]
   if dockerConfig != "":
     dockerFiles.add(dockerConfig / "config.json")
@@ -417,14 +418,12 @@ proc pinPodmanBuildSectionBaseImages*(ctx: DockerInvocation,
   let builtSections = ctx.builtDockerSections(allStages)
   if len(builtSections) == 0:
     return
-  if spec.pinnedBaseDigests == nil:
-    spec.pinnedBaseDigests = newTable[string, string]()
   let
     rootSection = ctx.getBaseDockerSection()
     # Buildah counts every stage through --target, including unused stages.
     buildSelectsPlatform = ctx.getTargetDockerSection() != ctx.dfSections[0] or
                            spec.selectedBuildPlatform() != nil
-  withRegistryAccess(newAuthFilesRegistryAccess(resolvePodmanAuthFiles(spec.authfile))):
+  withRegistryAccess(newAuthFilesRegistryAccess(resolvePodmanAuthFiles(spec.authfile, spec.dockerConfig))):
     for idx, s in ctx.dfSections:
       if policyCancellation.isSome():
         break
@@ -494,7 +493,7 @@ proc pinPodmanBuildSectionBaseImages*(ctx: DockerInvocation,
       if resolvedDigest != "":
         s.image.digest = resolvedDigest
         s.altDigests = altDigests
-        spec.pinnedBaseDigests[stageDictKey(ctx.dfSections, idx)] = resolvedDigest
+        spec.pinnedBaseDigests[stageDictKey(ctx.dfSections, idx)] = @[resolvedDigest] & altDigests
         result[idx] = if validConfigId(localImageId): localImageId else: s.image.asRepoDigest()
         if s == rootSection:
           spec.policyRootImage = result[idx]
@@ -542,13 +541,14 @@ proc populatePodmanMarkPolicyMetadata*(spec: podman_types.PodmanBuildSpec,
     spec.resolvedContainerfile,
     target,
   )
-  if spec.pinnedBaseDigests != nil and len(spec.pinnedBaseDigests) > 0:
+  if spec.pinnedBaseDigests.len > 0:
     for idx, s in ctx.dfSections:
       if s.image.digest == "":
         let key = stageDictKey(ctx.dfSections, idx)
-        let d = spec.pinnedBaseDigests.getOrDefault(key, "")
-        if d != "":
-          s.image.digest = d
+        let digests = spec.pinnedBaseDigests.getOrDefault(key)
+        if digests.len > 0:
+          s.image.digest = digests[0]
+          s.altDigests = digests[1 .. ^1]
   let targetSection = ctx.getTargetDockerSection()
   if targetSection != nil:
     let baseSection = ctx.getBaseDockerSection(targetSection)

@@ -352,11 +352,13 @@ type
   CopyInfo* = ref object of InfoBase
     flags*:  Table[string, DfFlag]
     frm*:    string
+    unknownFrom*: bool
     rawSrc*: seq[string]
     rawDst*: string
 
   RunInfo* = ref object of InfoBase
-    mounts*: seq[DfFlag]
+    mounts*: seq[string]
+    unknownMount*: bool
 
   UserInfo* = ref object of InfoBase
     str*: string

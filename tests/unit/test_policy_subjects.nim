@@ -82,7 +82,7 @@ proc testOnlyBuiltStagesAreChecked() =
                "RUN --mount=type=cache,target=/c --mount=from=\"tools\" true",
                "RUN --mount=from=${TOOLS} true"]:
     let ctx = invocation("ARG TOOLS=tools\nFROM busybox AS tools\nFROM alpine AS unused\n" &
-                         "FROM alpine\n" & line & "\n")
+                         "FROM alpine\nARG TOOLS\n" & line & "\n")
     doAssert ctx.buildSubjects().repos() == @["from:busybox", "from:alpine"], line
   # a mount that cannot be evaluated could reference any stage
   let unknown = invocation("FROM busybox AS tools\nFROM alpine\nRUN --mount=from=${UNSET} true\n")
@@ -149,6 +149,26 @@ proc mark(ctx: DockerInvocation): ChalkObj =
     contexts[k] = v
   data["DOCKER_ADDITIONAL_CONTEXTS"] = pack(contexts)
   extracted(pack(data).boxToJson())
+
+proc testCopySourceScope() =
+  for source in ["$TOOLS", "example.test/tools:${TOOLS}", "${BASE_TOOLS:-busybox}"]:
+    let ctx = invocation("FROM alpine AS parent\nENV TOOLS=$INHERITED\n" &
+                         "FROM parent AS release\nCOPY --from=" & source & " /a /a\n" &
+                         "ENV TOOLS=busybox\nFROM scratch AS later\n", target = "release")
+    for input in [ctx.buildSubjects(), ctx.mark().pushInput("test")]:
+      doAssert input.errors.len == 1 and "COPY --from" in input.errors[0].reason
+      for subject in input.subjects:
+        doAssert subject.source != "copy_from"
+  let known = invocation("FROM alpine AS parent\nENV TOOLS=busybox\n" &
+                         "FROM parent\nCOPY --from=$TOOLS /a /a\nENV TOOLS=nginx\n")
+  doAssert known.buildSubjects().repos() == @["from:alpine", "copy_from:busybox"]
+  let separate = invocation("FROM alpine AS unused\nENV TOOLS=busybox\n" &
+                            "FROM alpine\nCOPY --from=$TOOLS /a /a\n")
+  doAssert separate.buildSubjects().errors.len == 1
+  let replaced = invocation("FROM alpine AS tools\nCOPY --from=$TOOLS /a /a\nFROM tools\n",
+                            {"tools": "docker-image://busybox:1"})
+  doAssert replaced.buildSubjects().errors.len == 0
+  doAssert replaced.mark().pushInput("test").errors.len == 0
 
 proc testPushMatchesBuild() =
   # base stage replaced by a context, then copied from by index and by name
@@ -219,6 +239,7 @@ testOnlyBuiltStagesAreChecked()
 testStageOverriddenByContext()
 testUnresolvedContextsDoNotRaise()
 testMountedImages()
+testCopySourceScope()
 testPushMatchesBuild()
 testPushChecksMountedImages()
 testPushSkipsUnbuiltStages()

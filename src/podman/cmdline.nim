@@ -24,6 +24,7 @@ type NoticeTarget = object
   argStart:         int
   canLocalPushScan: bool
   isFarm:           bool
+  dockerConfig:     string
 
 const
   podmanGlobalBooleanFlags = [
@@ -70,6 +71,13 @@ const
     "--url",
     "--volumepath",
   ]
+  # Root flags recognized for routing even though policy cannot model their effects.
+  # Podman v5.7.1 cmd/podman/root.go defines their arity, including -H.
+  podmanHiddenValueFlags = [
+    "--context", "--default-mounts-file", "--host", "-H", "--max-workers",
+    "--namespace", "--network-backend", "--pull-option", "--registries-conf",
+  ]
+  podmanHiddenBooleanFlags = ["-D", "--debug"]
   # `--module` loads a containers.conf(5) module, which may set
   # `[engine] remote` or storage options.
   podmanStoreOrRemoteFlags = [
@@ -149,7 +157,7 @@ proc isStoreOrRemoteFlag(cur: string): bool =
 
 proc skipGlobalFlags(args: seq[string], i: var int,
                      leadingFlag: var Option[SafeFlagName],
-                     canLocalPushScan: var bool): bool =
+                     canLocalPushScan: var bool, dockerConfig: var string): bool =
   ## Consume documented Podman global/persistent flags starting at `args[i]`.
   ## Returns `false` if genuine help/version, `--`, or an unknown flag is seen.
   while i < len(args) and args[i].startsWith("-") and args[i] != "-":
@@ -183,10 +191,14 @@ proc skipGlobalFlags(args: seq[string], i: var int,
         leadingFlag.rememberLeadingFlag(cur)
         if isStoreOrRemoteFlag(cur):
           canLocalPushScan = false
+        if flag == "--config":
+          dockerConfig = args[i + 1]
         i += 2
         matched = true
         break
       if cur.startsWith(flag & "="):
+        if flag == "--config":
+          dockerConfig = cur[flag.len + 1 .. ^1]
         leadingFlag.rememberLeadingFlag(cur)
         if isStoreOrRemoteFlag(cur):
           canLocalPushScan = false
@@ -220,27 +232,50 @@ proc isUnknownGlobalFlag(cur: string): bool =
       return false
   return cur notin podmanGlobalValueFlags
 
+proc hiddenFlagNeedsOperand(flag: string): Option[bool] =
+  if flag in podmanHiddenValueFlags:
+    return some(true)
+  if '=' in flag or flag in podmanHiddenBooleanFlags:
+    return some(false)
+  if flag.startsWith("-") and not flag.startsWith("--"):
+    # In a short cluster, the first value flag consumes the rest of the
+    # token, or the next argument when the value flag ends the cluster.
+    for i in 1 ..< flag.len:
+      case flag[i]
+      of 'c', 'H': return some(i == flag.high)
+      of 'D', 'r': discard
+      else: return none(bool)
+    return some(false)
+  return none(bool)
+
 proc skipLeadingFlags(args: seq[string], i: var int,
                       leadingFlag: var Option[SafeFlagName],
                       unknownFlag: var Option[SafeFlagName],
                       canLocalPushScan: var bool,
-                      stepOverUnknown: bool): bool =
+                      dockerConfig: var string, stepOverUnknown: bool): bool =
   ## skipGlobalFlags, optionally stepping over flags Chalk does not know
   ## (hidden ones such as `--context`, or newer Podman releases) so policy can
   ## still recognize the build or push they precede.
   while true:
-    if skipGlobalFlags(args, i, leadingFlag, canLocalPushScan):
+    if skipGlobalFlags(args, i, leadingFlag, canLocalPushScan, dockerConfig):
       return true
     if not stepOverUnknown or not isUnknownGlobalFlag(args[i]):
       return false
     if unknownFlag.isNone():
       unknownFlag = safeFlagName(args[i])
     canLocalPushScan = false
-    let inlineValue = '=' in args[i]
+    let flag = args[i]
     i += 1
+    let needsOperand = hiddenFlagNeedsOperand(flag)
+    if needsOperand.isSome():
+      if needsOperand.get():
+        if i == args.len:
+          return false
+        i += 1
+      continue
     # The flag's arity is unknown. Take the next word as its operand unless it
     # names a Podman command, so `--bool run --name build` stays a `run`.
-    if not inlineValue and i < len(args) and
+    if i < len(args) and
         not args[i].startsWith("-") and args[i] notin podmanCommandNames:
       i += 1
 
@@ -252,9 +287,10 @@ proc noticeTarget(args: seq[string],
     unknownFlag      = none(SafeFlagName)
     canLocalPushScan = true
     isFarm           = false
+    dockerConfig     = ""
   template skipFlags(j: untyped): bool =
     skipLeadingFlags(args, j, leadingFlag, unknownFlag, canLocalPushScan,
-                     stepOverUnknown)
+                     dockerConfig, stepOverUnknown)
   if not skipFlags(i):
     return none(NoticeTarget)
 
@@ -302,6 +338,7 @@ proc noticeTarget(args: seq[string],
     argStart:         argStart,
     canLocalPushScan: canLocalPushScan,
     isFarm:           isFarm,
+    dockerConfig:     dockerConfig,
   ))
 
 const fallbackConfidentialFlags = [
@@ -725,9 +762,9 @@ type SubcommandFlagKind = enum
   sfkUnknown, sfkBool, sfkValue
 
 proc subcommandFlagKind(flag: string, operation: PodmanOperation): SubcommandFlagKind =
-  if flag == "-c" or flag in podmanGlobalValueFlags:
+  if flag == "-c" or flag in podmanGlobalValueFlags or flag in podmanHiddenValueFlags:
     return sfkValue
-  if flag in podmanGlobalBooleanFlags:
+  if flag in podmanGlobalBooleanFlags or flag in podmanHiddenBooleanFlags:
     return sfkBool
   case operation
   of poBuild:
@@ -1193,7 +1230,9 @@ proc classifyPodmanPolicySubcommand*(args: seq[string]): tuple[
       # real Containerfile or push destination instead of falling back to on_error.
       continue
     normalized.add(tok)
-  let inner = classifyPodmanArgs(normalized, allowImplicitFileContext = true)
+  var inner = classifyPodmanArgs(normalized, allowImplicitFileContext = true)
+  if inner.kind == prInstrument:
+    inner.spec.dockerConfig = target.dockerConfig
   if inner.kind in {prInstrument, prPush}:
     return (some(inner), target.canLocalPushScan)
   return (none(PodmanRoute), false)

@@ -1,4 +1,5 @@
 import std/[options, os, strutils, tables, tempfiles]
+import ../../src/docker/cmdline as docker_cmdline
 import ../../src/chalkjson
 import ../../src/types
 import ../../src/docker/[dockerfile, ids, policy_subjects]
@@ -477,9 +478,9 @@ proc testRound2ConsensusFixes() =
   let builderDigest = "c".repeat(64)
   let rootDigest    = "d".repeat(64)
   multiSpec.pinnedBaseDigests = {
-    "builder": builderDigest,
-    "":        rootDigest,
-  }.newTable()
+    "builder": @[builderDigest],
+    "":        @[rootDigest],
+  }.toTable()
   let multiDict = ChalkDict()
   let prevSub = subscribedKeys
   defer: subscribedKeys = prevSub
@@ -991,12 +992,38 @@ esac
   argMissingCtx.pinPodmanBuildSectionBaseImages(argMissingSpec, local127Stub)
   assertEq(argMissingCtx.dfSections[0].image.digest, "")
 
+proc testDockerBareBuildArg() =
+  const key = "CHALK_TEST_DUPLICATE_BUILD_ARG"
+  let oldSetting = getEnv("DOCKER_BUILDKIT")
+  let hadSetting = existsEnv("DOCKER_BUILDKIT")
+  let hadKey = existsEnv(key)
+  let oldKey = getEnv(key)
+  defer:
+    if hadSetting: putEnv("DOCKER_BUILDKIT", oldSetting) else: delEnv("DOCKER_BUILDKIT")
+    if hadKey: putEnv(key, oldKey)
+  delEnv(key)
+  for setting in ["false", "F", "0"]:
+    putEnv("DOCKER_BUILDKIT", setting)
+    for name in ["build", "buildx.build"]:
+      let ctx = DockerInvocation(cmd: DockerCmd.build, cmdName: name, processedArgs: @["."])
+      ctx.processedFlags["build-arg"] = FlagSpec(kind: afMultiArg,
+        strArrVal: {0: @[key & "=first", key]}.toOrderedTable())
+      discard ctx.extractDockerCommand()
+      if name == "build":
+        doAssert key notin ctx.foundBuildArgs
+      else:
+        doAssert ctx.foundBuildArgs[key] == "first"
+
 proc testPr825ReviewFollowups() =
   # 1. Unknown leading global flags stay quiet without policy; under policy the
   #    build or push behind them routes to policy.on_error.
   doAssert classifyPodmanArgs(@["--context", "default", "build", "."]).skip.isNone()
   for (args, op, flag) in [
     (@["--context", "default", "build", "."], poBuild, "--context"),
+    (@["--namespace", "run", "image", "push", "sample"], poPush, "--namespace"),
+    (@["--context", "build", "push", "sample"], poPush, "--context"),
+    (@["-Hremote", "--debug", "build", "."], poBuild, "-H"),
+    (@["-Dc", "run", "build", "."], poBuild, "-D"),
     (@["--network-backend=netavark", "--log-level=debug", "build", "."], poBuild,
      "--network-backend"),
     (@["--log-level=debug", "--unknown-bool", "image", "push", "x"], poPush, "--unknown-bool"),
@@ -1008,10 +1035,12 @@ proc testPr825ReviewFollowups() =
     assertEq(route.skip.get().operation, op)
     assertEq(route.skip.get().reason.kind, psrUnsupportedFlag)
     assertEq(string(route.skip.get().reason.flag.get()), flag)
-    # Arity is unknown, so the inner command is not parsed for real subjects.
+    # Unsupported globals still route recognized operations through on_error.
     doAssert classifyPodmanPolicySubcommand(args).route.isNone(), $args
   for args in [
     @["--unknown-bool", "run", "--name", "build", "alpine"],
+    @["--namespace", "build", "ps"],
+    @["--registries-conf", "push", "version"],
     @["--unknown", "value", "ps"],
     @["--unknown", "value", "other", "build", "."],
     @["--context", "default", "build", "--help"],
@@ -1079,9 +1108,22 @@ proc testPr825ReviewFollowups() =
   assertEq(multiCtx.dfSections[0].altDigests, @[listDig])
   let subject = multiCtx.buildSubjects().subjects[0]
   assertEq(subject.digests, @[instDig, listDig])
+  multiSpec.containerfileText = "FROM alpine:3.20\n"
+  let prevSubscriptions = subscribedKeys
+  defer: subscribedKeys = prevSubscriptions
+  subscribedKeys["DOCKER_BASE_IMAGES"] = true
+  let mark = ChalkDict()
+  populatePodmanMarkPolicyMetadata(multiSpec, nil, mark)
+  let encoded = parseJson(pack(mark).boxToJson()).nimJsonToBox()
+  let pushed = pushInput(ChalkObj(extract: unpack[ChalkDict](encoded)), "local/app:1")
+  assertEq(pushed.errors.len, 0)
+  assertEq(pushed.subjects.len, 1)
+  assertEq(pushed.subjects[0].digests, subject.digests)
   for approved in [instDig, listDig]:
     let allowed: seq[AllowedImage] = @[(kind: "digest", value: "sha256:" & approved)]
     assertEq(subject.image.checkImage(subject.digests, allowed).result, mrAllowed)
+    assertEq(pushed.subjects[0].image.checkImage(pushed.subjects[0].digests, allowed).result,
+             mrAllowed)
 
   # 5. Podman falls back to Docker's config after its own auth files.
   let
@@ -1109,6 +1151,13 @@ proc testPr825ReviewFollowups() =
   putEnv("XDG_RUNTIME_DIR", tmpDir / "no-runtime")
   putEnv("HOME", homeDir)
   assertEq(resolvePodmanAuthFiles(""), @[dockerAuth, legacyAuth])
+  putEnv("DOCKER_CONFIG", homeDir / ".docker")
+  for prefix in [@["--config", altDocker], @["--config=old", "--config=" & altDocker]]:
+    let parsed = classifyPodmanPolicySubcommand(prefix & @["image", "build", "."])
+    let spec = parsed.route.get().spec
+    assertEq(resolvePodmanAuthFiles(spec.authfile, spec.dockerConfig),
+             @[altDocker / "config.json", legacyAuth])
+    assertEq(resolvePodmanAuthFiles("explicit-auth.json", spec.dockerConfig), @["explicit-auth.json"])
   putEnv("DOCKER_CONFIG", altDocker)
   assertEq(resolvePodmanAuthFiles(""), @[altDocker / "config.json", legacyAuth])
   assertEq(resolvePodmanAuthFiles(tmpDir / "explicit.json"), @[tmpDir / "explicit.json"])
@@ -1143,6 +1192,7 @@ proc testPr825ReviewFollowups() =
   let moduleSub = classifyPodmanPolicySubcommand(@["--module", "remote.conf", "build", "."])
   doAssert moduleSub.route.isSome() and not moduleSub.canLocalPushScan
 
+testDockerBareBuildArg()
 testPr825ReviewFollowups()
 testCmdlinePolicyFieldsAndRedaction()
 testItem1RefusedMetadataAndOnError()

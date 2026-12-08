@@ -136,10 +136,11 @@ type
     startupPlan*:           Option[StartupPlan]
     sbom*:                  PodmanSbomNativeOutputs
     authfile*:              string
+    dockerConfig*:          string  ## global --config directory for registry lookup
     labelInstructions*:     seq[string]
     policyRootImage*:       string  ## immutable root reference resolved by build policy
     requiredPolicyBases*:     Table[int, string]  ## stages approved only by an enforcing digest rule
-    pinnedBaseDigests*:     TableRef[string, string]
+    pinnedBaseDigests*:     Table[string, seq[string]]
 
   PodmanRoute* = object
     originalArgs*:     seq[string]

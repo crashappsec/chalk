@@ -61,11 +61,14 @@ proc runDockerGetEverything*(args: seq[string],
     raise newException(ValueError, msg & " - exited with non-zero " & $result.exitCode)
   return result
 
+proc buildKitDisabled*(): bool =
+  getEnv("DOCKER_BUILDKIT") in ["0", "f", "F", "false", "False", "FALSE"]
+
 proc getBuildXVersion*(): Version =
   once:
     if getDockerExeLocation() == "":
       return buildXVersion
-    if getEnv("DOCKER_BUILDKIT") == "0":
+    if buildKitDisabled():
       if dockerInvocation != nil and dockerInvocation.cmd == build and dockerInvocation.foundBuildx:
         trace("docker: DOCKER_BUILDKIT is disabled but explicitly running with buildx")
       else:

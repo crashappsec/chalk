@@ -109,6 +109,11 @@ proc buildSubjects*(ctx: DockerInvocation, allStages = false): PolicyInput =
     result.subjects.add(PolicySubject(image: original, raw: $original, digests: digests,
                                       stage: section.alias, source: "from"))
   for section in sections:
+    if section.alias != "" and ctx.hasNamedContext(section.alias):
+      continue
+    if section.copies.anyIt(it.unknownFrom):
+      result.errors.add(collectionError("cannot determine the source of a COPY --from in stage: " &
+                                        section.alias))
     if section.unknownMount:
       result.errors.add(collectionError("cannot determine the source of a RUN --mount in stage: " &
                                         section.alias))
@@ -297,6 +302,9 @@ proc pushSubjects*(chalk: ChalkObj): PolicyInput =
       continue
     var digests: seq[string]
     digests.addDigest(metadataString(fields.getOrDefault("digest", pack(""))))
+    if "alt_digests" in fields:
+      for digest in metadataList(fields["alt_digests"]):
+        digests.addDigest(metadataString(digest))
     digests.addDigest(image.digest)
     result.subjects.add(PolicySubject(image: image, raw: uri, digests: digests,
                                       stage: alias, source: "from"))
@@ -307,6 +315,9 @@ proc pushSubjects*(chalk: ChalkObj): PolicyInput =
         continue
       for item in metadataList(items):
         let fields = metadataTable(item)
+        if metadataBool(fields.getOrDefault("unknown_from", pack(false))):
+          result.errors.add(collectionError("cannot determine the source of a COPY --from in stage: " & alias))
+          continue
         let frm = metadataString(fields.getOrDefault("from", pack("")))
         let uri = metadataString(fields.getOrDefault("uri", pack("")))
         if frm == "":

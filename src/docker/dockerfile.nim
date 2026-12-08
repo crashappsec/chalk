@@ -458,16 +458,15 @@ proc evalOneVarSub(ctx:    DockerParse,
   return ""
 
 # Cannot have substitutions, so it's easy to parse.
-proc parseArg(ctx: DockerParse, t: DockerCommand) =
+proc parseArg(ctx: DockerParse, t: DockerCommand, heading: Table[string, string]) =
   let i = t.rawArg.find("=")
-  if i == -1:
-    ctx.args[t.rawArg] = ""
-  else:
-    let
-      name = unicode.strip(t.rawArg[0 ..< i])
-      val  = unicode.strip(t.rawArg[i + 1 .. ^1])
-
-    ctx.args[name] = val
+  let name = unicode.strip(if i < 0: t.rawArg else: t.rawArg[0 ..< i])
+  if name in ctx.inArgs:
+    ctx.args[name] = ctx.inArgs[name]
+  elif i >= 0:
+    ctx.args[name] = unicode.strip(t.rawArg[i + 1 .. ^1])
+  elif name notin ctx.args:
+    ctx.args[name] = heading.getOrDefault(name)
 
 template inBaseEnvScope(ctx: DockerParse, body: untyped) =
   ## Evaluates `body` where variables may come from the base image; sets
@@ -591,6 +590,14 @@ proc parseAddOrCopy[T: InfoBase](ctx: DockerParse, t: DockerCommand): T =
   if len(errs) != 0:
     result.error = errs.join("\n")
 
+proc mountSource(mount: string): string =
+  ## https://docs.docker.com/reference/dockerfile/#run---mount
+  for field in mount.split(','):
+    let parts = field.split('=', maxsplit = 1)
+    if len(parts) == 2 and strutils.strip(parts[0]).toLowerAscii() == "from":
+      return strutils.strip(strutils.strip(parts[1]), chars = {'"', '\''})
+  return ""
+
 proc parseRun(ctx: DockerParse, t: DockerCommand): RunInfo =
   ## only --mount flags are kept as they can depend on other stages;
   ## the shell command after them is not lexed
@@ -607,17 +614,14 @@ proc parseRun(ctx: DockerParse, t: DockerCommand): RunInfo =
       if flag.isNone() or i != len(toks):
         result.error = "could not parse " & word
       else:
-        result.mounts.add(flag.get())
+        var errors: seq[string]
+        let source = mountSource(ctx.evalFlag(flag.get(), errors))
+        if errors.len > 0:
+          result.unknownMount = true
+        elif source != "":
+          result.mounts.add(source)
     except:
       result.error = "could not parse " & word & ": " & getCurrentExceptionMsg()
-
-proc mountSource(mount: string): string =
-  ## https://docs.docker.com/reference/dockerfile/#run---mount
-  for field in mount.split(','):
-    let parts = field.split('=', maxsplit = 1)
-    if len(parts) == 2 and strutils.strip(parts[0]).toLowerAscii() == "from":
-      return strutils.strip(strutils.strip(parts[1]), chars = {'"', '\''})
-  return ""
 
 proc parseFrom(ctx: DockerParse, t: DockerCommand): FromInfo =
   let toks = ctx.lexSubableLine(t, t.rawArg)
@@ -947,9 +951,16 @@ proc parseAndEval(s:      Stream,
 
   var
     parse        = s.baseDockerParse()
+    scope        = parse
+    stages: Table[string, DockerParse]
     gotFirstFrom = false
     res: seq[InfoBase] = @[]
 
+  parse.inArgs = args
+  for key in ["BUILDPLATFORM", "BUILDOS", "BUILDARCH", "BUILDVARIANT",
+              "TARGETPLATFORM", "TARGETOS", "TARGETARCH", "TARGETVARIANT"]:
+    if key in args:
+      parse.args[key] = args[key]
   for tok in parse.tokens:
     let tokenErrorCount = len(errors)
     if len(tok.errors) != 0:
@@ -969,21 +980,35 @@ proc parseAndEval(s:      Stream,
     case cmd.name
     of "RUN":
       firstFromCheck()
-      res.add(parse.parseRun(cmd))
+      res.add(scope.parseRun(cmd))
     of "ARG":
-      parse.parseArg(cmd)
+      scope.parseArg(cmd, parse.args)
     of "ENV":
       firstFromCheck()
-      errors &= parse.parseEnv(cmd)
+      errors &= scope.parseEnv(cmd)
     of "FROM":
       gotFirstFrom = true
-      res.add(parse.parseFrom(cmd))
+      let item = parse.parseFrom(cmd)
+      res.add(item)
+      # FROM uses global arguments. Each stage inherits its parent's ENV and
+      # ARG values, while an external base supplies an unknown environment.
+      var fromErrors: seq[string]
+      let image = parse.evalOrReturnEmptyString(item.image, fromErrors)
+      scope = DockerParse(currentEscape: parse.currentEscape, inArgs: args)
+      if image.toLowerAscii() in stages:
+        let parent = stages[image.toLowerAscii()]
+        scope.args = parent.args
+        scope.envs = parent.envs
+        scope.baseDependentEnvs = parent.baseDependentEnvs
+      if item.asArg.isSome():
+        let alias = parse.evalOrReturnEmptyString(item.asArg, fromErrors)
+        stages[alias.toLowerAscii()] = scope
     of "SHELL":
       firstFromCheck()
       res.add(parse.parseShell(cmd))
     of "LABEL":
       firstFromCheck()
-      res.add(parse.parseLabel(cmd))
+      res.add(scope.parseLabel(cmd))
     of "ENTRYPOINT":
       firstFromCheck()
       res.add(parse.parseEntryPoint(cmd))
@@ -998,21 +1023,24 @@ proc parseAndEval(s:      Stream,
       res.add(parse.parseOnBuild(cmd))
     of "ADD":
       firstFromCheck()
-      res.add(parseAddOrCopy[AddInfo](parse, cmd))
+      res.add(parseAddOrCopy[AddInfo](scope, cmd))
     of "COPY":
       firstFromCheck()
-      res.add(parseAddOrCopy[CopyInfo](parse, cmd))
+      let copy = parseAddOrCopy[CopyInfo](scope, cmd)
+      if "--from" in copy.flags:
+        var fromErrors: seq[string]
+        scope.inBaseEnvScope:
+          let source = scope.evalFlag(copy.flags["--from"], fromErrors)
+          copy.unknownFrom = scope.sawBaseEnv or fromErrors.len > 0 or source == ""
+          if not copy.unknownFrom:
+            copy.frm = source
+      res.add(copy)
     else:
       firstFromCheck()
 
     if len(errors) > commandErrorCount:
       issues.addIssue(cfikSyntax, containerInstruction(cmd.name),
                       some(cmd.startLine + 1))
-
-  # input args take precedence over any ARG params
-  parse.inArgs = args
-  for k, v in args:
-    parse.args[k] = v
 
   return (parse, res)
 
@@ -1089,21 +1117,12 @@ proc evalAndExtractDockerfile*(ctx: DockerInvocation, args: Table[string, string
       for k, v in LabelInfo(obj).labels:
         labels[k] = v
     elif obj of CopyInfo:
-      let copy = CopyInfo(obj)
-      if "--from" in copy.flags:
-        copy.frm = parse.evalFlag(copy.flags["--from"], errors)
-      section.copies.add(copy)
+      section.copies.add(CopyInfo(obj))
     elif obj of RunInfo:
       let run = RunInfo(obj)
-      if run.error != "":
+      if run.error != "" or run.unknownMount:
         section.unknownMount = true
-      for flag in run.mounts:
-        let before = len(errors)
-        let source = mountSource(parse.evalFlag(flag, errors))
-        if len(errors) != before:
-          section.unknownMount = true
-        elif source != "":
-          section.mounts.add(source)
+      section.mounts.add(run.mounts)
 
     # TODO: when we support CopyInfo, we need to add a case for it here
     # to save the source location as a hint for where to look for git info
@@ -1382,8 +1401,6 @@ proc copyStage*(ctx: DockerInvocation, frm: string): DockerFileSection =
     result = ctx.dfSections[parseInt(frm)]
 
 proc stageDependencies(ctx: DockerInvocation, section: DockerFileSection): seq[DockerFileSection] =
-  if section.alias != "" and ctx.namedContext(section.alias).isSome():
-    return # the context replaces the whole stage
   if section.parent != nil:
     result.add(section.parent)
   for frm in section.copies.mapIt(it.frm) & section.mounts:
@@ -1413,9 +1430,11 @@ proc builtDockerSections*(ctx: DockerInvocation, allStages = false): seq[DockerF
     let s = pending.pop()
     if s in seen:
       continue
-    if s.unknownMount:
-      return targetSections # cannot tell what else it uses up to target
     seen.add(s)
+    if s.alias != "" and ctx.hasNamedContext(s.alias):
+      continue # the context replaces the whole stage, including its instructions
+    if s.unknownMount or s.copies.anyIt(it.unknownFrom):
+      return targetSections # cannot tell what else it uses up to target
     pending.add(ctx.stageDependencies(s))
   return ctx.dfSections.filterIt(it in seen)
 
@@ -1442,41 +1461,43 @@ proc baseImageInfo(ctx: DockerInvocation, section: DockerFileSection): BaseImage
       return
     s = s.parent
 
-proc addImageFields[T](result: var T, image: DockerImage, context: Option[NamedContext]) =
+proc addImageFields(fields: ChalkDict, image: DockerImage, context: Option[NamedContext]) =
   if context.isSome():
-    result["named_context"] = sanitizeContextRef(context.get().value)
+    fields["named_context"] = pack(sanitizeContextRef(context.get().value))
   if not image.exists():
     # unresolved context: there is no image identity to record
-    result["uri"] = ""
+    fields["uri"] = pack("")
     return
-  result["uri"]      = $image
-  result["repo"]     = image.repo
+  fields["uri"]      = pack($image)
+  fields["repo"]     = pack(image.repo)
   if image.registry != "":
-    result["registry"] = image.registry
-  result["name"]     = image.name
+    fields["registry"] = pack(image.registry)
+  fields["name"]     = pack(image.name)
   if image.tag != "":
-    result["tag"]    = image.tag
+    fields["tag"]    = pack(image.tag)
   if image.digest != "":
-    result["digest"] = image.digest
+    fields["digest"] = pack(image.digest)
 
-proc formatBaseImage(ctx: DockerInvocation, section: DockerFileSection, built: bool): TableRef[string, string] =
+proc formatBaseImage(ctx: DockerInvocation, section: DockerFileSection, built: bool): ChalkDict =
   let
     base = ctx.getBaseDockerSection(section)
     info = ctx.baseImageInfo(section)
-  result = newTable[string, string]()
+  result = ChalkDict()
   # lets consumers tell these marks apart from ones that predate named context metadata
-  result["named_contexts"] = "resolved"
-  result["built"]          = $built
-  result["from"]     = $section.image
+  result["named_contexts"] = pack("resolved")
+  result["built"]          = pack($built)
+  result["from"]     = pack($section.image)
   result.addImageFields(info.image, info.context)
   if base.chalk != nil:
     let
       config   = unpack[string](base.chalk.collectedData.getOrDefault("_IMAGE_CONFIG_DIGEST", pack("")))
       metadata = unpack[string](base.chalk.collectedData.getOrDefault("_METADATA_ID", pack("")))
     if config != "":
-      result["config_digest"] = config
+      result["config_digest"] = pack(config)
     if metadata != "":
-      result["metadata_id"]   = metadata
+      result["metadata_id"]   = pack(metadata)
+  if info.context.isNone() and base.altDigests.len > 0:
+    result["alt_digests"] = pack(base.altDigests)
 
 proc stageDictKey*(sections: seq[DockerFileSection], idx: int): string =
   let alias = sections[idx].alias
@@ -1498,23 +1519,20 @@ proc formatBaseImages*(ctx: DockerInvocation, allStages = false): ChalkDict =
     result[key] = pack(ctx.formatBaseImage(section, section in built))
 
 proc formatCopyImage(ctx: DockerInvocation, frm: string): ChalkDict =
-  var fields = newTable[string, string]()
+  result = ChalkDict()
   let stage = ctx.copyStage(frm)
   if stage != nil:
     let info = ctx.baseImageInfo(stage)
-    fields.addImageFields(info.image, info.context)
+    result.addImageFields(info.image, info.context)
   else:
     let context = ctx.namedContext(frm)
     let image =
       if context.isSome(): (if context.get().kind == nckImage: context.get().image else: ("", "", ""))
       else: parseImage(frm, defaultTag = "")
-    fields.addImageFields(image, context)
-  result = ChalkDict()
+    result.addImageFields(image, context)
   result["from"] = pack(frm)
   if stage != nil:
     result["from_stage"] = pack(true)
-  for k, v in fields:
-    result[k] = pack(v)
 
 proc copiesFromImage(ctx: DockerInvocation, frm: string): bool =
   ## false for local directory contexts, which are not images
@@ -1529,8 +1547,15 @@ proc formatCopyImages*(ctx: DockerInvocation): ChalkDict =
   ## RUN --mount=from= sources are recorded too, as push checks them like COPY --from
   result = ChalkDict()
   for idx, section in ctx.dfSections:
+    if section.alias != "" and ctx.hasNamedContext(section.alias):
+      continue
     var copies: seq[ChalkDict] = @[]
     for copy in section.copies:
+      if copy.unknownFrom:
+        let item = ChalkDict()
+        item["unknown_from"] = pack(true)
+        copies.add(item)
+        continue
       if not ctx.copiesFromImage(copy.frm):
         continue
       let item = ctx.formatCopyImage(copy.frm)

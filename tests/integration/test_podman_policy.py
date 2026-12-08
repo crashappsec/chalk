@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end integration tests for Podman build & push policy parity (Phase 2b Items 1 & 2)."""
 
+import base64
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -57,6 +58,9 @@ if argv and argv[0] == "build":
 with open(os.environ["PODMAN_POLICY_CALLS"], "a", encoding="utf-8") as stream:
     stream.write(json.dumps(record) + "\n")
 
+if argv == ["--namespace", "build", "ps"]:
+    sys.exit(0)
+
 if argv == ["info", "--format", "json"]:
     print(json.dumps({
         "host": {
@@ -102,11 +106,14 @@ if argv[:2] == ["image", "inspect"]:
     fresh_ref = os.environ.get("PODMAN_POLICY_FRESH_REF")
     fresh_id = os.environ.get("PODMAN_POLICY_FRESH_ID")
     fresh = fresh_ref and argv[2] in (fresh_ref, fresh_id)
+    digests = [fresh_ref] if fresh else ["docker.io/library/alpine@sha256:" + "b" * 64]
+    if os.environ.get("PODMAN_POLICY_MULTI_DIGEST") and not fresh:
+        digests.insert(0, "docker.io/library/alpine@sha256:" + "e" * 64)
     print(json.dumps([{
         "Id": fresh_id if fresh else "a" * 64,
         "Digest": fresh_ref.split("@")[1] if fresh else "sha256:" + "b" * 64,
         "RepoTags": ["local/app:1", "docker.io/library/alpine:3.20"],
-        "RepoDigests": [fresh_ref] if fresh else ["docker.io/library/alpine@sha256:" + "b" * 64],
+        "RepoDigests": digests,
         "Os": "linux",
         "Architecture": os.environ["PODMAN_POLICY_ARCH"],
         "Config": {
@@ -343,6 +350,19 @@ def run_all() -> None:
     with tempfile.TemporaryDirectory(prefix="chalk-podman-policy-") as tmp:
         root = Path(tmp)
         fake_dir = make_fake_podman(root)
+
+        # A namespace named "build" is an operand, even when policy is enabled.
+        listed = invoke(root, fake_dir, "namespace_list", ["--namespace", "build", "ps"], golden_policy())
+        assert listed["returncode"] == 0 and not policy_results(listed), listed
+        assert any(c["argv"] == ["--namespace", "build", "ps"] for c in listed["calls"]), listed
+
+        unresolved = invoke(
+            root, fake_dir, "unresolved_copy", ["build", "__CTX__"], golden_policy(),
+            containerfile="FROM alpine:3.20\nENV TOOLS=$BASE_TOOLS\nCOPY --from=$TOOLS /bin/tool /bin/tool\n",
+        )
+        assert unresolved["returncode"] == 1 and not build_calls(unresolved), unresolved
+        assert policy_results(unresolved)[0]["result"] == "blocked", unresolved
+        assert "COPY --from" in unresolved["summary"], unresolved
 
         # 1. Observe (audit) mode violation: emits policy report + summary, exits 0, runs podman build
         res = invoke(
@@ -1150,10 +1170,20 @@ def run_all() -> None:
             "r2_digest_local_podman_pass",
             ["build", "--pull=missing", "__CTX__"],
             digest_allow_cfg,
+            extra_env={"PODMAN_POLICY_MULTI_DIGEST": "1"},
             containerfile='FROM alpine:3.20\nCMD ["/bin/true"]\n',
         )
         assert res_digest_ok["returncode"] == 0, res_digest_ok
         assert policy_results(res_digest_ok)[0]["result"] == "pass", res_digest_ok
+
+        if BINARY_IS_LINUX_ELF:
+            mark = build_calls(res_digest_ok)[0]["chalk_json"]
+            pushed = invoke(
+                root, fake_dir, "push_verified_alternate_digest",
+                ["push", "local/app:1"], digest_allow_cfg, scan_mark=mark,
+            )
+            assert pushed["returncode"] == 0 and len(push_calls(pushed)) == 1, pushed
+            assert policy_results(pushed)[0]["result"] == "pass", pushed
 
         digest_wrong_cfg = (
             "policy {\n"
@@ -1582,10 +1612,14 @@ def run_all() -> None:
         remote_digest = hashlib.sha256(manifest_bytes).hexdigest()
         assert remote_digest != "b" * 64
 
+        manifest_auth = []
+
         class MockRegistryHandler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
             def do_HEAD(self):
+                if self.path.startswith("/v2/alpine/manifests/"):
+                    manifest_auth.append(self.headers.get("Authorization"))
                 if self.path == "/v2/":
                     self.send_response(200)
                     self.send_header("Content-Length", "0")
@@ -1648,6 +1682,21 @@ def run_all() -> None:
         thread.start()
         try:
             ref = f"127.0.0.1:{port}/alpine:3.20"
+            config_dir = root / "team-docker-config"
+            config_dir.mkdir()
+            credential = base64.b64encode(b"fixture:team").decode()
+            (config_dir / "config.json").write_text(json.dumps({
+                "auths": {f"127.0.0.1:{port}": {"auth": credential}}
+            }), encoding="utf-8")
+            configured = invoke(
+                root, fake_dir, "global_config_registry_auth",
+                [f"--config={config_dir}", "build", "--pull=always", "__CTX__"],
+                digest_allow_cfg.replace("b" * 64, remote_digest),
+                containerfile=f"FROM {ref}\n",
+                extra_env={"DOCKER_CONFIG": str(root / "empty-config")},
+            )
+            assert policy_results(configured)[0]["result"] == "pass", configured
+            assert f"Basic {credential}" in manifest_auth, manifest_auth
             # Policy allows ONLY stale cached `b*64`: must block because remote moved.
             res_stale_block = invoke(
                 root,
