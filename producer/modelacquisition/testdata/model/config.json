@@ -1,0 +1,7 @@
+{
+  "architectures": ["FixtureTransformer"],
+  "model_type": "fixture-transformer",
+  "hidden_size": 1,
+  "num_hidden_layers": 0,
+  "torch_dtype": "float32"
+}

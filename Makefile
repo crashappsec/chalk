@@ -222,6 +222,28 @@ src/utils/pingttl: src/utils/pingttl.nim
 	-docker compose run --rm --no-deps --entrypoint=strace tests -- $$(pwd)/$@ 1.1.1.1 2
 
 # ----------------------------------------------------------------------------
+# MODEL ACQUISITION PRODUCER (nested Go module)
+
+.PHONY: model-acquisition-test
+model-acquisition-test:
+	cd producer/modelacquisition && go test ./...
+
+.PHONY: model-acquisition-race
+model-acquisition-race:
+	cd producer/modelacquisition && go test -race ./...
+
+.PHONY: model-acquisition-lint
+model-acquisition-lint:
+	@unformatted="$$(find producer/modelacquisition -name '*.go' -exec gofmt -l {} +)"; \
+		if [ -n "$$unformatted" ]; then \
+			echo "gofmt required:"; echo "$$unformatted"; exit 1; \
+		fi
+	cd producer/modelacquisition && go vet ./...
+
+.PHONY: model-acquisition-check
+model-acquisition-check: model-acquisition-lint model-acquisition-test model-acquisition-race
+
+# ----------------------------------------------------------------------------
 # MISC
 
 .PHONY: lint-dust

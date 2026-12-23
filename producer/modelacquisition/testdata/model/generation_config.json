@@ -1,0 +1,6 @@
+{
+  "max_length": 32,
+  "do_sample": false,
+  "eos_token_id": 2,
+  "pad_token_id": 0
+}

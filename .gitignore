@@ -18,6 +18,9 @@ chalk-tmp
 chalk-*.tmp
 *.o
 *.json
+!producer/modelacquisition/schemas/*.json
+!producer/modelacquisition/testdata/*.json
+!producer/modelacquisition/testdata/model/*.json
 *.jsonl
 !package.json
 !tsconfig.json

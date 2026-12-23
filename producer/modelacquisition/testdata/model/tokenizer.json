@@ -1,0 +1,8 @@
+{
+  "version": "1.0",
+  "model": {
+    "type": "WordLevel",
+    "vocab": {"[PAD]": 0, "hello": 1, "world": 2}
+  },
+  "added_tokens": [{"id": 0, "content": "[PAD]", "special": true}]
+}
