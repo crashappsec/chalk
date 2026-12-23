@@ -17,6 +17,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"sort"
 )
 
@@ -84,25 +85,88 @@ type fileOpenError struct{ err error }
 func (e fileOpenError) Error() string { return e.err.Error() }
 func (e fileOpenError) Unwrap() error { return e.err }
 
-func hashFile(ctx context.Context, path string, bufferSize int) (string, int64, error) {
+type fileObservation struct {
+	digest string
+	size   int64
+	info   os.FileInfo
+}
+
+type observeFileFunc func(context.Context, string, int) (fileObservation, error)
+
+type fileChangedError struct{ reason string }
+
+func (e fileChangedError) Error() string { return "artifact changed during acquisition: " + e.reason }
+
+func observeFile(ctx context.Context, path string, bufferSize int) (fileObservation, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return "", 0, fileOpenError{err: err}
+		return fileObservation{}, fileOpenError{err: err}
 	}
+	before, beforeErr := file.Stat()
 	digest, size, hashErr := Hash(ctx, file, bufferSize)
+	after, afterErr := file.Stat()
 	closeErr := file.Close()
+	if beforeErr != nil {
+		return fileObservation{}, beforeErr
+	}
 	if hashErr != nil {
-		return "", 0, hashErr
+		return fileObservation{}, hashErr
+	}
+	if afterErr != nil {
+		return fileObservation{}, afterErr
 	}
 	if closeErr != nil {
-		return "", 0, closeErr
+		return fileObservation{}, closeErr
 	}
-	return digest, size, nil
+	if !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+		return fileObservation{}, fileChangedError{reason: "file identity, size, or modification time changed while hashing"}
+	}
+	if size != after.Size() {
+		return fileObservation{}, fileChangedError{reason: "bytes hashed do not match the stable file size"}
+	}
+	return fileObservation{digest: digest, size: size, info: after}, nil
+}
+
+func hashFile(ctx context.Context, path string, bufferSize int) (string, int64, error) {
+	observation, err := observeFile(ctx, path, bufferSize)
+	return observation.digest, observation.size, err
+}
+
+func canonicalArtifactPath(path string) (string, error) {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	absolute = filepath.Clean(absolute)
+	resolved, err := filepath.EvalSymlinks(absolute)
+	if err == nil {
+		absolute = filepath.Clean(resolved)
+	}
+	return absolute, nil
+}
+
+func sameSizeExpectation(left, right *int64) bool {
+	if left == nil || right == nil {
+		return left == nil && right == nil
+	}
+	return *left == *right
+}
+
+type cachedFileObservation struct {
+	observation  fileObservation
+	expectedSHA  string
+	expectedSize *int64
 }
 
 // Acquire observes the exact declared set. Open/read failures and expectation
 // mismatches become signed gaps; the producer does not silently omit them.
+// Successful files are hashed once per canonical path. Aliases must declare
+// identical expectations and retain the same file identity, size, and mtime.
 func Acquire(ctx context.Context, spec Spec, options ProduceOptions) (Payload, error) {
+	return acquireWithHasher(ctx, spec, options, observeFile)
+}
+
+func acquireWithHasher(ctx context.Context, spec Spec, options ProduceOptions, hasher observeFileFunc) (Payload, error) {
 	if err := validateSpec(spec); err != nil {
 		return Payload{}, err
 	}
@@ -114,22 +178,60 @@ func Acquire(ctx context.Context, spec Spec, options ProduceOptions) (Payload, e
 	for _, item := range declared {
 		roles[item.Role] = &RoleCoverage{Role: item.Role}
 	}
+	cache := make(map[string]cachedFileObservation, len(declared))
 	for _, item := range declared {
+		if err := ctx.Err(); err != nil {
+			return Payload{}, err
+		}
 		role := roles[item.Role]
 		role.Expected++
-		digest, size, err := hashFile(ctx, item.Path, options.BufferSize)
+		canonicalPath, err := canonicalArtifactPath(item.Path)
 		if err != nil {
-			if ctx.Err() != nil {
-				return Payload{}, ctx.Err()
-			}
-			reason := "read_failed"
-			var openErr fileOpenError
-			if errors.As(err, &openErr) {
-				reason = "open_failed"
-			}
-			gaps = append(gaps, Gap{Name: item.Name, Role: item.Role, Reason: reason})
-			continue
+			return Payload{}, err
 		}
+		var observation fileObservation
+		cached, ok := cache[canonicalPath]
+		if ok {
+			if cached.expectedSHA != item.ExpectedSHA256 || !sameSizeExpectation(cached.expectedSize, item.ExpectedSize) {
+				return Payload{}, fmt.Errorf("canonical file aliases for %q have conflicting digest/size expectations", item.Name)
+			}
+			current, err := os.Stat(canonicalPath)
+			if err != nil {
+				return Payload{}, fmt.Errorf("cached artifact could not be checked again: %w", err)
+			}
+			if !os.SameFile(cached.observation.info, current) || current.Size() != cached.observation.size ||
+				!current.ModTime().Equal(cached.observation.info.ModTime()) {
+				return Payload{}, fileChangedError{reason: "cached file identity, size, or modification time differs between aliases"}
+			}
+			observation = cached.observation
+		} else {
+			observation, err = hasher(ctx, canonicalPath, options.BufferSize)
+			if err != nil {
+				if ctx.Err() != nil {
+					return Payload{}, ctx.Err()
+				}
+				var changed fileChangedError
+				if errors.As(err, &changed) {
+					return Payload{}, changed
+				}
+				reason := "read_failed"
+				var openErr fileOpenError
+				if errors.As(err, &openErr) {
+					reason = "open_failed"
+				}
+				gaps = append(gaps, Gap{Name: item.Name, Role: item.Role, Reason: reason})
+				continue
+			}
+			var expectedSize *int64
+			if item.ExpectedSize != nil {
+				value := *item.ExpectedSize
+				expectedSize = &value
+			}
+			cache[canonicalPath] = cachedFileObservation{
+				observation: observation, expectedSHA: item.ExpectedSHA256, expectedSize: expectedSize,
+			}
+		}
+		digest, size := observation.digest, observation.size
 		artifacts = append(artifacts, Artifact{
 			Name: item.Name, Role: item.Role, Format: item.Format,
 			SHA256: digest, Size: size, Acquired: "streamed",

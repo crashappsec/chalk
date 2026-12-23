@@ -95,6 +95,10 @@ func validateURI(label, value string, max int) error {
 	if err != nil || !u.IsAbs() || u.Scheme == "" {
 		return fmt.Errorf("%s must be an absolute URI", label)
 	}
+	if strings.EqualFold(u.Scheme, "file") ||
+		(len(value) >= 3 && value[1] == ':' && (value[2] == '/' || value[2] == '\\')) {
+		return fmt.Errorf("%s cannot be a local filesystem path", label)
+	}
 	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return fmt.Errorf("%s cannot contain credentials, a query, or a fragment", label)
 	}
@@ -147,15 +151,19 @@ func validateCaller(caller *CallerInformation) error {
 	if caller == nil {
 		return nil
 	}
-	for label, value := range map[string]string{
-		"caller model":             caller.Model,
-		"caller source repository": caller.SourceRepository,
-		"caller source revision":   caller.SourceRevision,
-	} {
-		if value != "" {
-			if err := validateText(label, value, 512); err != nil {
-				return err
-			}
+	if caller.Model != "" {
+		if err := validateText("caller model", caller.Model, 512); err != nil {
+			return err
+		}
+	}
+	if caller.SourceRepository != "" {
+		if err := validateURI("caller source repository", caller.SourceRepository, 512); err != nil {
+			return err
+		}
+	}
+	if caller.SourceRevision != "" {
+		if err := validateRevision(caller.SourceRevision); err != nil {
+			return fmt.Errorf("caller source revision: %w", err)
 		}
 	}
 	return nil
@@ -440,9 +448,11 @@ func receiptID(payload Payload) (string, error) {
 	return "mar_" + hex.EncodeToString(sum[:]), nil
 }
 
-// FederationKeyID mirrors api#441 FederationKeyID for MODEL purpose (3).
+// FederationKeyID mirrors api#441 exactly: utils.HashID joins the lowercase
+// hex public key and fmt.Sprint(MODEL enum), whose value is
+// FEDERATION_KEY_PURPOSE_MODEL, with a pipe before SHA-256 truncation.
 func FederationKeyID(publicKey ed25519.PublicKey) string {
-	sum := sha256.Sum256([]byte(hex.EncodeToString(publicKey) + "|3"))
+	sum := sha256.Sum256([]byte(hex.EncodeToString(publicKey) + "|FEDERATION_KEY_PURPOSE_MODEL"))
 	return "fek_" + hex.EncodeToString(sum[:])[:28]
 }
 

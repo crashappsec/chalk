@@ -24,6 +24,7 @@ func TestHydraulicsSchemaIsClosedAndMetadataOnly(t *testing.T) {
 	forbiddenProperties := map[string]bool{
 		"path": true, "local_path": true, "content": true, "contents": true,
 		"raw": true, "raw_content": true, "model_bytes": true, "weights": true,
+		"caller": true,
 	}
 	var walk func(any) error
 	walk = func(node any) error {

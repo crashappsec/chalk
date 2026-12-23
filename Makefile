@@ -240,8 +240,29 @@ model-acquisition-lint:
 		fi
 	cd producer/modelacquisition && go vet ./...
 
+.PHONY: model-acquisition-api-compat
+model-acquisition-api-compat:
+	@if [ -z "$(CHALK_API_DIR)" ]; then \
+		echo "CHALK_API_DIR must point to a crashappsec/api checkout"; exit 2; \
+	fi
+	@work_dir="$$(mktemp -d)"; trap 'rm -rf "$$work_dir"' EXIT; \
+		GOWORK="$$work_dir/go.work" go work init \
+			"$(abspath $(CHALK_API_DIR))" \
+			"$(abspath producer/modelacquisition)" \
+			"$(abspath producer/modelacquisition/apicompat)"; \
+		GOWORK="$$work_dir/go.work" go work edit \
+			-replace=github.com/crashappsec/api@v0.0.0="$(abspath $(CHALK_API_DIR))" \
+			-replace=github.com/crashappsec/chalk/producer/modelacquisition@v0.0.0="$(abspath producer/modelacquisition)"; \
+		GOWORK="$$work_dir/go.work" go vet \
+			github.com/crashappsec/api/chalkmodelacquisitioncompat; \
+		GOWORK="$$work_dir/go.work" go test -count=1 -v \
+			github.com/crashappsec/api/chalkmodelacquisitioncompat
+
 .PHONY: model-acquisition-check
 model-acquisition-check: model-acquisition-lint model-acquisition-test model-acquisition-race
+	@if [ -n "$(CHALK_API_DIR)" ]; then \
+		$(MAKE) model-acquisition-api-compat CHALK_API_DIR="$(CHALK_API_DIR)"; \
+	fi
 
 # ----------------------------------------------------------------------------
 # MISC

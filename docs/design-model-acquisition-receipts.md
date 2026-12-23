@@ -58,11 +58,18 @@ handoff. Model/config/tokenizer bytes are never receipt fields.
 ### Caller information is not authority
 
 `Envelope.Caller` is an optional, explicitly unsigned compatibility slot for a
-caller-provided model/source hint. It is bounded, informational, ignored by
-verification, and omitted from API requests. Changing it does not change the
-signed source assertion. Only the independently provisioned producer/publisher
-key's signature authorizes the signed `Payload.Source` assertion; that assertion
-still is not independent source resolution.
+caller-provided model/source hint in a **standalone receipt**. It is bounded,
+informational, ignored by verification, and stripped by `BuildHandoff`; the
+handoff schema and validator reject any non-nil caller field. It is also omitted
+from API requests. Changing caller hints therefore cannot change handoff bytes
+or retry identity, and does not change the standalone receipt signature or ID.
+Caller repository hints reject userinfo, queries, fragments, `file:` URIs, and
+local paths, preventing credential-bearing URLs from entering even standalone
+receipts.
+
+Only the independently provisioned producer/publisher key's signature
+authorizes the signed `Payload.Source` assertion; that assertion still is not
+independent source resolution.
 
 This is intentionally stricter than treating the existing caller-attestation
 plugin's free-form `info.source` or `info.revision` as provenance.
@@ -72,8 +79,14 @@ plugin's free-form `info.source` or `info.revision` as provenance.
 `Hash` reads through a fixed reusable buffer. The default is 128 KiB, with an
 allowed range of 4 KiB through 1 MiB. It does not allocate from artifact size,
 load a model into memory, or mmap model content. `Acquire` opens and hashes one
-artifact at a time. Cancellation, read errors, no-progress readers, integer
-overflow, and buffer limits are explicit.
+artifact at a time. Within one acquisition, a successful file is hashed once
+per cleaned absolute, symlink-resolved canonical path. Aliases must have
+identical digest/size expectations. Every cached alias is re-stat'ed, and a
+changed file identity, size, or modification time aborts acquisition rather
+than reusing stale evidence. Failed opens/reads are not cached.
+
+Cancellation, read errors, no-progress readers, integer overflow, and buffer
+limits are explicit.
 
 Other bounds are:
 
@@ -113,7 +126,7 @@ coverage, invalid identities, and unsupported schema/domain versions.
 The key ID matches api#441's MODEL-purpose `FederationKeyID`:
 
 ```text
-fek_ + first_28_hex(sha256(hex_lowercase(ed25519_public_key) + "|3"))
+fek_ + first_28_hex(sha256(hex_lowercase(ed25519_public_key) + "|FEDERATION_KEY_PURPOSE_MODEL"))
 ```
 
 Public keys are **not** trusted from a receipt. A separately provisioned
@@ -153,6 +166,11 @@ reviewed Hydraulics relation; the generic model-statement API cannot currently
 represent every strict field.
 
 `HandoffPublisher` accepts only an already bounded metadata JSON body.
+`BuildHandoff` and `ParseHandoff` validate and canonically encode once, retaining
+a private deep snapshot. CLI marshaling and `PublishHandoff` retries reuse those
+bytes without repeating JSON validation/encoding. Any subsequent mutation falls
+back to full validation and re-encoding, preventing stale cached output.
+
 `PublishHandoff` makes one attempt and performs no automatic retry. After an
 uncertain outcome, retry the same `Handoff`: receipt bytes, handoff bytes,
 source ID, and API idempotency key remain identical. Transport sequence or
@@ -195,7 +213,10 @@ deployed.
 handoff, API request, and real model components. Behavior tests create wrong
 hash/source/signature, expiry, revoked/wrong-subject/wrong-destination key,
 incomplete acquisition, API tamper, strict-parser, maximum-shape, and
-deterministic retry cases.
+deterministic retry cases. Additional regressions cover the real API enum key
+identity, caller credential/path rejection and handoff stripping, 64 canonical
+file aliases with one hash, cached size/mtime mutation failures, and exact JSON
+encoding counters.
 
 ## Verification
 
@@ -203,11 +224,22 @@ From the repository root:
 
 ```bash
 make model-acquisition-check
+make model-acquisition-api-compat CHALK_API_DIR=/path/to/crashappsec/api
 ```
 
-This runs `gofmt` validation, `go vet`, `go test ./...`, and `go test -race ./...`
-inside the nested Go module. The fixture compatibility check also runs the CLI
-against the committed signed payloads.
+The first target runs `gofmt` validation, `go vet`, `go test ./...`, and
+`go test -race ./...` inside the nested Go module. The second uses a temporary
+Go workspace (without modifying the API checkout) to call the real api#441
+`FederationKeyID` and `ModelSigningBytes`, resolve the committed key through the
+trust/receipt/API statement, and verify both signature paths. Setting
+`CHALK_API_DIR` on `model-acquisition-check` also runs this compatibility test.
+
+Run the validated-byte reuse benchmarks with:
+
+```bash
+cd producer/modelacquisition
+go test -run '^$' -bench HandoffMarshal -benchmem
+```
 
 ## Producer deployment gates
 

@@ -13,10 +13,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 type boundedPatternReader struct {
@@ -134,6 +137,121 @@ func TestLargeSafeTensorsAcquisitionAndHandoff(t *testing.T) {
 	}
 	if len(wire) > MaxHandoffBytes || bytes.Contains(wire, []byte("large-streamed")) {
 		t.Fatal("large model contents or an oversized body reached handoff")
+	}
+}
+
+func canonicalAliasSpec(t *testing.T, path string, count int) Spec {
+	t.Helper()
+	spec := fixtureSpec(t)
+	spec.Artifacts = make([]ArtifactSpec, 0, count)
+	directory := filepath.Dir(path)
+	for i := 0; i < count; i++ {
+		role := RoleComponent
+		if i == 0 {
+			role = RoleWeights
+		}
+		artifactPath := path
+		if i%2 == 1 {
+			artifactPath = filepath.Join(directory, "aliases", "..", filepath.Base(path))
+		}
+		spec.Artifacts = append(spec.Artifacts, ArtifactSpec{
+			Name: fmt.Sprintf("%02d-%s.bin", i, role), Role: role, Path: artifactPath, Format: "bin",
+		})
+	}
+	return spec
+}
+
+func TestCanonicalFileAliasesHashOnlyOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "model.bin")
+	data := bytes.Repeat([]byte{0x5a}, 2*1024*1024)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spec := canonicalAliasSpec(t, path, MaxArtifacts)
+	digest := sha256.Sum256(data)
+	size := int64(len(data))
+	for i := range spec.Artifacts {
+		spec.Artifacts[i].ExpectedSHA256 = hex.EncodeToString(digest[:])
+		spec.Artifacts[i].ExpectedSize = &size
+	}
+	calls := 0
+	payload, err := acquireWithHasher(context.Background(), spec, ProduceOptions{BufferSize: MinBuffer},
+		func(ctx context.Context, path string, bufferSize int) (fileObservation, error) {
+			calls++
+			return observeFile(ctx, path, bufferSize)
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("64 canonical aliases caused %d file reads/hashes, want one", calls)
+	}
+	if payload.Coverage.State != CoverageComplete || payload.Coverage.Expected != MaxArtifacts ||
+		payload.Coverage.Observed != MaxArtifacts || payload.Coverage.Verified != MaxArtifacts ||
+		len(payload.Artifacts) != MaxArtifacts {
+		t.Fatalf("cached aliases changed exact coverage: %+v", payload.Coverage)
+	}
+
+	conflicting := canonicalAliasSpec(t, path, 2)
+	wrongSize := size + 1
+	conflicting.Artifacts[0].ExpectedSize = &size
+	conflicting.Artifacts[1].ExpectedSize = &wrongSize
+	calls = 0
+	_, err = acquireWithHasher(context.Background(), conflicting, ProduceOptions{},
+		func(ctx context.Context, path string, bufferSize int) (fileObservation, error) {
+			calls++
+			return observeFile(ctx, path, bufferSize)
+		})
+	if err == nil || !strings.Contains(err.Error(), "conflicting digest/size expectations") {
+		t.Fatalf("conflicting cached expectations were accepted: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("conflicting alias test hashed %d times, want one", calls)
+	}
+}
+
+func TestCachedFileSizeAndMtimeChangesFail(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		mutate func(*testing.T, string, []byte)
+	}{
+		{name: "size", mutate: func(t *testing.T, path string, data []byte) {
+			if err := os.WriteFile(path, append(data, 0x01), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "mtime", mutate: func(t *testing.T, path string, _ []byte) {
+			changed := time.Date(2031, 1, 2, 3, 4, 5, 0, time.UTC)
+			if err := os.Chtimes(path, changed, changed); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "model.bin")
+			data := bytes.Repeat([]byte{0x33}, 128*1024)
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			spec := canonicalAliasSpec(t, path, 2)
+			calls := 0
+			_, err := acquireWithHasher(context.Background(), spec, ProduceOptions{},
+				func(ctx context.Context, canonicalPath string, bufferSize int) (fileObservation, error) {
+					calls++
+					observation, err := observeFile(ctx, canonicalPath, bufferSize)
+					if err == nil && calls == 1 {
+						test.mutate(t, canonicalPath, data)
+					}
+					return observation, err
+				})
+			var changed fileChangedError
+			if !errors.As(err, &changed) {
+				t.Fatalf("cached %s change did not abort acquisition: %v", test.name, err)
+			}
+			if calls != 1 {
+				t.Fatalf("mutation test performed %d hashes, want one", calls)
+			}
+		})
 	}
 }
 

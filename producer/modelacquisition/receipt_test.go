@@ -442,6 +442,183 @@ func TestMaximumShapeAndStrictParsing(t *testing.T) {
 	}
 }
 
+func TestFederationKeyIDMatchesPinnedAPIVector(t *testing.T) {
+	publicKey := fixtureKey.Public().(ed25519.PublicKey)
+	const expected = "fek_09fc0b640edba689113eec7bf8f8"
+	if actual := FederationKeyID(publicKey); actual != expected {
+		t.Fatalf("MODEL-purpose key ID differs from api#441 vector: got %s want %s", actual, expected)
+	}
+	envelope := produceFixture(t)
+	anchor := fixtureAnchor()
+	if envelope.Signature.KeyID != expected || anchor.KeyID != expected {
+		t.Fatal("receipt and trust anchor did not resolve the pinned API key identity")
+	}
+	result, err := VerifyEnvelope(envelope, []TrustAnchor{anchor}, fixtureIssued.Add(time.Minute), observationFor(envelope))
+	if err != nil || !result.Accepted || result.Signature != StateValid {
+		t.Fatalf("pinned key/signature roundtrip failed: %+v, %v", result, err)
+	}
+	handoff, err := BuildHandoff(envelope, anchor, fixtureKey, fixtureIssued.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if handoff.APIRequest.Statement.SignerKeyID != expected {
+		t.Fatal("API statement resolved a different signer key")
+	}
+	if err := VerifyAPIRequest(envelope, *handoff.APIRequest, anchor); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCallerHintsAreValidatedAndNeverInHandoff(t *testing.T) {
+	firstSpec := fixtureSpec(t)
+	secondSpec := fixtureSpec(t)
+	secondSpec.Caller = &CallerInformation{
+		Model:            "caller/a-different-unresolved-model",
+		SourceRepository: "https://caller.example.test/different",
+		SourceRevision:   strings.Repeat("e", 40),
+	}
+	first, err := Produce(context.Background(), firstSpec, fixtureKey, ProduceOptions{BufferSize: MinBuffer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := Produce(context.Background(), secondSpec, fixtureKey, ProduceOptions{BufferSize: MinBuffer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.ReceiptID != second.ReceiptID || first.Signature.Value != second.Signature.Value {
+		t.Fatal("unsigned caller hints changed standalone receipt identity or signature")
+	}
+	firstReceipt, _ := MarshalReceipt(*first)
+	secondReceipt, _ := MarshalReceipt(*second)
+	if bytes.Equal(firstReceipt, secondReceipt) {
+		t.Fatal("test requires different standalone caller hint bytes")
+	}
+	firstHandoff, err := BuildHandoff(*first, fixtureAnchor(), fixtureKey, fixtureIssued.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondHandoff, err := BuildHandoff(*second, fixtureAnchor(), fixtureKey, fixtureIssued.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Caller == nil || second.Caller == nil {
+		t.Fatal("BuildHandoff mutated the standalone input receipt")
+	}
+	if firstHandoff.Receipt.Caller != nil || secondHandoff.Receipt.Caller != nil {
+		t.Fatal("caller hints reached a handoff")
+	}
+	firstBody, err := MarshalHandoff(*firstHandoff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondBody, err := MarshalHandoff(*secondHandoff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(firstBody, secondBody) || firstHandoff.SourceID != secondHandoff.SourceID ||
+		firstHandoff.APIRequest.Mutation.IdempotencyKey != secondHandoff.APIRequest.Mutation.IdempotencyKey {
+		t.Fatal("caller hints changed handoff bytes or retry identity")
+	}
+	for _, secretHint := range []string{"caller.invalid", "caller.example.test", "a-different-unresolved-model"} {
+		if bytes.Contains(firstBody, []byte(secretHint)) {
+			t.Fatalf("handoff leaked caller hint %q", secretHint)
+		}
+	}
+	withCaller := *firstHandoff
+	withCaller.Receipt.Caller = first.Caller
+	if _, err := MarshalHandoff(withCaller); err == nil {
+		t.Fatal("validateHandoff accepted non-nil caller hints")
+	}
+	var object map[string]any
+	if err := json.Unmarshal(firstBody, &object); err != nil {
+		t.Fatal(err)
+	}
+	object["receipt"].(map[string]any)["caller"] = map[string]any{"model": "untrusted"}
+	withCallerWire, _ := json.Marshal(object)
+	if _, err := ParseHandoff(withCallerWire); err == nil {
+		t.Fatal("strict handoff parser accepted caller hints")
+	}
+
+	for _, repository := range []string{
+		"https://user:secret@example.test/model",
+		"https://example.test/model?token=secret",
+		"https://example.test/model#secret",
+		"file:///tmp/private-model",
+		"/tmp/private-model",
+		`C:\\private\\model`,
+	} {
+		spec := fixtureSpec(t)
+		spec.Caller.SourceRepository = repository
+		if _, err := Produce(context.Background(), spec, fixtureKey, ProduceOptions{}); err == nil {
+			t.Fatalf("credential-bearing/local caller repository was accepted: %q", repository)
+		}
+	}
+}
+
+func TestHandoffValidatedBytesAreReusedAndMutationSafe(t *testing.T) {
+	envelope := produceFixture(t)
+	before := handoffJSONMarshalCalls.Load()
+	handoff, err := BuildHandoff(envelope, fixtureAnchor(), fixtureKey, fixtureIssued.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls := handoffJSONMarshalCalls.Load() - before; calls != 1 {
+		t.Fatalf("BuildHandoff performed %d JSON encodes, want exactly one", calls)
+	}
+	expected, err := MarshalHandoff(*handoff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisher := &recordingPublisher{}
+	for i := 0; i < 4; i++ {
+		actual, err := MarshalHandoff(*handoff)
+		if err != nil || !bytes.Equal(actual, expected) {
+			t.Fatalf("cached CLI marshal changed bytes: %v", err)
+		}
+		if err := PublishHandoff(context.Background(), publisher, *handoff); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls := handoffJSONMarshalCalls.Load() - before; calls != 1 {
+		t.Fatalf("cached CLI/publish retries performed %d total JSON encodes", calls)
+	}
+	if len(publisher.bodies) != 4 {
+		t.Fatal("missing publish attempts")
+	}
+	for _, body := range publisher.bodies {
+		if !bytes.Equal(body, expected) {
+			t.Fatal("publish retry changed deterministic bytes")
+		}
+	}
+
+	parsed, err := ParseHandoff(expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls := handoffJSONMarshalCalls.Load() - before; calls != 2 {
+		t.Fatalf("ParseHandoff should canonicalize once, got %d total encodes", calls)
+	}
+	if _, err := MarshalHandoff(*parsed); err != nil {
+		t.Fatal(err)
+	}
+	if calls := handoffJSONMarshalCalls.Load() - before; calls != 2 {
+		t.Fatal("parsed handoff did not reuse its validated canonical bytes")
+	}
+
+	mutated := *handoff
+	mutated.Signer.Revocation.ReceiptRef = "fixture://federation/key-revision/changed"
+	mutatedWire, err := MarshalHandoff(mutated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(mutatedWire, expected) || !bytes.Contains(mutatedWire, []byte("key-revision/changed")) {
+		t.Fatal("mutation emitted stale cached bytes")
+	}
+	if calls := handoffJSONMarshalCalls.Load() - before; calls != 3 {
+		t.Fatal("valid mutation did not trigger exactly one re-encode")
+	}
+}
+
 func TestAPIProtoJSONEscapingCompatibility(t *testing.T) {
 	statement := APIStatement{
 		OriginTenant: "origin<&>", Publisher: "publisher<&>", ArtifactSHA256: strings.Repeat("0", 64),

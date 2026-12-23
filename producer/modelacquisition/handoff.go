@@ -13,7 +13,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -63,7 +65,16 @@ type Handoff struct {
 	Signer     KeyMetadata `json:"signer"`
 	APIState   string      `json:"api_state"`
 	APIRequest *APIRequest `json:"api_request,omitempty"`
+
+	cache *handoffCache
 }
+
+type handoffCache struct {
+	wire     []byte
+	snapshot Handoff
+}
+
+var handoffJSONMarshalCalls atomic.Uint64
 
 // apiSigningStatement has the exact field order and omissions of api#441's
 // protojson ModelStatement after statementId, createdAt, and signature clear.
@@ -271,9 +282,13 @@ func BuildHandoff(envelope Envelope, anchor TrustAnchor, privateKey ed25519.Priv
 	if verification.Signature != StateValid || verification.Key != StateValid || verification.Freshness != StateValid {
 		return nil, errors.New("untrusted, revoked, or expired acquisition cannot be handed off")
 	}
+	// Caller hints are valid only in a standalone receipt. They are unsigned and
+	// may contain caller-specific text, so never copy them into transport bytes.
+	receipt := envelope
+	receipt.Caller = nil
 	handoff := &Handoff{
 		Schema: HandoffSchema, SourceID: envelope.ReceiptID, ObservedAt: envelope.Payload.IssuedAt,
-		Receipt: envelope, Signer: KeyMetadata{
+		Receipt: receipt, Signer: KeyMetadata{
 			KeyID: anchor.KeyID, OriginTenant: anchor.OriginTenant, DestinationTenant: anchor.DestinationTenant,
 			Publisher: anchor.Publisher, NotBefore: anchor.NotBefore.UTC(), ExpiresAt: anchor.ExpiresAt.UTC(),
 			Revocation: anchor.Revocation,
@@ -291,22 +306,78 @@ func BuildHandoff(envelope Envelope, anchor TrustAnchor, privateKey ed25519.Priv
 		handoff.APIState = "eligible"
 		handoff.APIRequest = request
 	}
-	data, err := MarshalHandoff(*handoff)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := ParseHandoff(data); err != nil {
+	if err := cacheValidatedHandoff(handoff); err != nil {
 		return nil, err
 	}
 	return handoff, nil
 }
 
+func cloneSlice[T any](values []T) []T {
+	if values == nil {
+		return nil
+	}
+	return append(make([]T, 0, len(values)), values...)
+}
+
+func cloneHandoffValue(handoff Handoff) Handoff {
+	clone := handoff
+	clone.cache = nil
+	clone.Receipt.Payload.Artifacts = cloneSlice(handoff.Receipt.Payload.Artifacts)
+	clone.Receipt.Payload.Coverage.Roles = cloneSlice(handoff.Receipt.Payload.Coverage.Roles)
+	clone.Receipt.Payload.Coverage.Gaps = cloneSlice(handoff.Receipt.Payload.Coverage.Gaps)
+	if handoff.Receipt.Caller != nil {
+		caller := *handoff.Receipt.Caller
+		clone.Receipt.Caller = &caller
+	}
+	if handoff.Signer.Revocation.RevokedAt != nil {
+		revokedAt := *handoff.Signer.Revocation.RevokedAt
+		clone.Signer.Revocation.RevokedAt = &revokedAt
+	}
+	if handoff.APIRequest != nil {
+		request := *handoff.APIRequest
+		request.Statement.ComponentDigests = cloneSlice(handoff.APIRequest.Statement.ComponentDigests)
+		request.Statement.Signature = cloneSlice(handoff.APIRequest.Statement.Signature)
+		clone.APIRequest = &request
+	}
+	return clone
+}
+
+func marshalHandoffJSON(handoff Handoff) ([]byte, error) {
+	handoffJSONMarshalCalls.Add(1)
+	return json.Marshal(handoff)
+}
+
+func cacheValidatedHandoff(handoff *Handoff) error {
+	if err := validateHandoff(*handoff); err != nil {
+		return err
+	}
+	data, err := marshalHandoffJSON(*handoff)
+	if err != nil {
+		return err
+	}
+	if len(data) > MaxHandoffBytes {
+		return errors.New("model acquisition Hydraulics handoff exceeds its byte bound")
+	}
+	handoff.cache = &handoffCache{wire: data, snapshot: cloneHandoffValue(*handoff)}
+	return nil
+}
+
 // MarshalHandoff enforces the profile's 128 KiB Hydraulics body ceiling.
+// BuildHandoff and ParseHandoff cache one validated canonical encoding. Copies
+// reuse those bytes across CLI output and transport retries, but any mutation
+// falls back to full validation and re-encoding rather than emitting stale data.
 func MarshalHandoff(handoff Handoff) ([]byte, error) {
+	if handoff.cache != nil {
+		current := handoff
+		current.cache = nil
+		if reflect.DeepEqual(current, handoff.cache.snapshot) {
+			return bytes.Clone(handoff.cache.wire), nil
+		}
+	}
 	if err := validateHandoff(handoff); err != nil {
 		return nil, err
 	}
-	data, err := json.Marshal(handoff)
+	data, err := marshalHandoffJSON(handoff)
 	if err != nil {
 		return nil, err
 	}
@@ -323,6 +394,9 @@ func validateHandoff(handoff Handoff) error {
 	}
 	if err := validateEnvelope(handoff.Receipt); err != nil {
 		return err
+	}
+	if handoff.Receipt.Caller != nil {
+		return errors.New("Hydraulics handoff must not contain unsigned caller hints")
 	}
 	if handoff.Signer.KeyID != handoff.Receipt.Signature.KeyID ||
 		handoff.Signer.OriginTenant != handoff.Receipt.Payload.OriginTenant ||
@@ -355,7 +429,7 @@ func ParseHandoff(data []byte) (*Handoff, error) {
 	if err := strictDecode(data, MaxHandoffBytes, &handoff); err != nil {
 		return nil, err
 	}
-	if err := validateHandoff(handoff); err != nil {
+	if err := cacheValidatedHandoff(&handoff); err != nil {
 		return nil, err
 	}
 	return &handoff, nil

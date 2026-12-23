@@ -168,7 +168,9 @@ type DetachedSignature struct {
 }
 
 // CallerInformation is unsigned and informational. It is never consulted for
-// verification and is omitted from API registration requests.
+// verification and is omitted from both Hydraulics handoffs and API
+// registration requests. Repository hints reject credentials, queries,
+// fragments, and local filesystem paths.
 type CallerInformation struct {
 	Model            string `json:"model,omitempty"`
 	SourceRepository string `json:"source_repository,omitempty"`

@@ -147,15 +147,6 @@
         "value": {"$ref": "#/definitions/signature"}
       }
     },
-    "caller": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "model": {"type": "string", "minLength": 1, "maxLength": 512},
-        "source_repository": {"type": "string", "minLength": 1, "maxLength": 512},
-        "source_revision": {"type": "string", "minLength": 1, "maxLength": 512}
-      }
-    },
     "receipt": {
       "type": "object",
       "additionalProperties": false,
@@ -164,8 +155,7 @@
         "schema": {"const": "crashoverride.chalk.model-acquisition-receipt.v1"},
         "receipt_id": {"$ref": "#/definitions/receiptID"},
         "payload": {"$ref": "#/definitions/payload"},
-        "signature": {"$ref": "#/definitions/detachedSignature"},
-        "caller": {"$ref": "#/definitions/caller"}
+        "signature": {"$ref": "#/definitions/detachedSignature"}
       }
     },
     "revocation": {
