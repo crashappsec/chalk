@@ -1,0 +1,221 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://crashoverride.com/schemas/chalk/model-acquisition-handoff-v1.json",
+  "title": "Chalk signed model acquisition Hydraulics handoff v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "source_id", "observed_at", "receipt", "signer", "api_state"],
+  "properties": {
+    "schema": {"const": "crashoverride.chalk.model-acquisition-handoff.v1"},
+    "source_id": {"$ref": "#/definitions/receiptID"},
+    "observed_at": {"$ref": "#/definitions/timestamp"},
+    "receipt": {"$ref": "#/definitions/receipt"},
+    "signer": {"$ref": "#/definitions/signer"},
+    "api_state": {"enum": ["eligible", "withheld_incomplete"]},
+    "api_request": {"$ref": "#/definitions/apiRequest"}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"api_state": {"const": "eligible"}}},
+      "then": {"required": ["api_request"]}
+    },
+    {
+      "if": {"properties": {"api_state": {"const": "withheld_incomplete"}}},
+      "then": {"not": {"required": ["api_request"]}}
+    }
+  ],
+  "definitions": {
+    "timestamp": {"type": "string", "format": "date-time", "maxLength": 64},
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$", "minLength": 64, "maxLength": 64},
+    "receiptID": {"type": "string", "pattern": "^mar_[0-9a-f]{64}$", "minLength": 68, "maxLength": 68},
+    "keyID": {"type": "string", "pattern": "^fek_[0-9a-f]{28}$", "minLength": 32, "maxLength": 32},
+    "tenant": {"type": "string", "minLength": 1, "maxLength": 256},
+    "publisher": {"type": "string", "minLength": 1, "maxLength": 512},
+    "format": {"type": "string", "pattern": "^[a-z0-9][a-z0-9.+_-]{0,127}$", "minLength": 1, "maxLength": 128},
+    "role": {"enum": ["weights", "config", "tokenizer", "processor", "component"]},
+    "coverageState": {"enum": ["complete", "incomplete"]},
+    "signature": {"type": "string", "contentEncoding": "base64", "minLength": 88, "maxLength": 88},
+    "model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version", "uri", "format"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 512},
+        "version": {"type": "string", "minLength": 1, "maxLength": 256},
+        "uri": {"type": "string", "format": "uri", "minLength": 1, "maxLength": 2048},
+        "format": {"$ref": "#/definitions/format"}
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository", "revision"],
+      "properties": {
+        "repository": {"type": "string", "format": "uri", "minLength": 1, "maxLength": 512},
+        "revision": {"type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$", "minLength": 40, "maxLength": 64}
+      }
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "role", "format", "sha256", "size", "acquired"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 256},
+        "role": {"$ref": "#/definitions/role"},
+        "format": {"$ref": "#/definitions/format"},
+        "sha256": {"$ref": "#/definitions/digest"},
+        "size": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+        "acquired": {"const": "streamed"}
+      }
+    },
+    "gap": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "role", "reason"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 256},
+        "role": {"$ref": "#/definitions/role"},
+        "reason": {"enum": ["open_failed", "read_failed", "digest_mismatch", "size_mismatch", "digest_and_size_mismatch"]}
+      }
+    },
+    "roleCoverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "expected", "observed", "verified", "state"],
+      "properties": {
+        "role": {"$ref": "#/definitions/role"},
+        "expected": {"type": "integer", "minimum": 1, "maximum": 64},
+        "observed": {"type": "integer", "minimum": 0, "maximum": 64},
+        "verified": {"type": "integer", "minimum": 0, "maximum": 64},
+        "state": {"$ref": "#/definitions/coverageState"}
+      }
+    },
+    "coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scope", "state", "expected", "observed", "verified", "outside_declared_set", "roles"],
+      "properties": {
+        "scope": {"const": "declared_artifact_set"},
+        "state": {"$ref": "#/definitions/coverageState"},
+        "expected": {"type": "integer", "minimum": 1, "maximum": 64},
+        "observed": {"type": "integer", "minimum": 0, "maximum": 64},
+        "verified": {"type": "integer", "minimum": 0, "maximum": 64},
+        "outside_declared_set": {"const": "unknown"},
+        "roles": {"type": "array", "minItems": 1, "maxItems": 5, "items": {"$ref": "#/definitions/roleCoverage"}},
+        "gaps": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"$ref": "#/definitions/gap"}}
+      }
+    },
+    "limitations": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_revision", "license", "training_provenance", "safety_or_quality", "provider_data_use", "current_revocation"],
+      "properties": {
+        "source_revision": {"const": "publisher_assertion_only"},
+        "license": {"const": "unknown"},
+        "training_provenance": {"const": "unknown"},
+        "safety_or_quality": {"const": "unknown"},
+        "provider_data_use": {"const": "unknown"},
+        "current_revocation": {"const": "unknown_offline"}
+      }
+    },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profile", "origin_tenant", "destination_tenant", "publisher", "model", "source", "artifacts", "coverage", "limitations", "issued_at", "expires_at"],
+      "properties": {
+        "profile": {"const": "crashoverride.chalk.model-acquisition-receipt.v1"},
+        "origin_tenant": {"$ref": "#/definitions/tenant"},
+        "destination_tenant": {"$ref": "#/definitions/tenant"},
+        "publisher": {"$ref": "#/definitions/publisher"},
+        "model": {"$ref": "#/definitions/model"},
+        "source": {"$ref": "#/definitions/source"},
+        "artifacts": {"type": "array", "maxItems": 64, "items": {"$ref": "#/definitions/artifact"}},
+        "coverage": {"$ref": "#/definitions/coverage"},
+        "limitations": {"$ref": "#/definitions/limitations"},
+        "issued_at": {"$ref": "#/definitions/timestamp"},
+        "expires_at": {"$ref": "#/definitions/timestamp"}
+      }
+    },
+    "detachedSignature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["algorithm", "domain", "key_id", "value"],
+      "properties": {
+        "algorithm": {"const": "ed25519"},
+        "domain": {"const": "crashoverride.chalk.model-acquisition.v1"},
+        "key_id": {"$ref": "#/definitions/keyID"},
+        "value": {"$ref": "#/definitions/signature"}
+      }
+    },
+    "receipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "receipt_id", "payload", "signature"],
+      "properties": {
+        "schema": {"const": "crashoverride.chalk.model-acquisition-receipt.v1"},
+        "receipt_id": {"$ref": "#/definitions/receiptID"},
+        "payload": {"$ref": "#/definitions/payload"},
+        "signature": {"$ref": "#/definitions/detachedSignature"}
+      }
+    },
+    "revocation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state", "observed_at", "receipt_ref"],
+      "properties": {
+        "state": {"enum": ["not_revoked", "revoked", "unknown"]},
+        "observed_at": {"$ref": "#/definitions/timestamp"},
+        "revoked_at": {"$ref": "#/definitions/timestamp"},
+        "receipt_ref": {"type": "string", "minLength": 1, "maxLength": 512}
+      }
+    },
+    "signer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key_id", "origin_tenant", "destination_tenant", "publisher", "not_before", "expires_at", "revocation"],
+      "properties": {
+        "key_id": {"$ref": "#/definitions/keyID"},
+        "origin_tenant": {"$ref": "#/definitions/tenant"},
+        "destination_tenant": {"$ref": "#/definitions/tenant"},
+        "publisher": {"$ref": "#/definitions/publisher"},
+        "not_before": {"$ref": "#/definitions/timestamp"},
+        "expires_at": {"$ref": "#/definitions/timestamp"},
+        "revocation": {"$ref": "#/definitions/revocation"}
+      }
+    },
+    "apiMutation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["idempotencyKey"],
+      "properties": {
+        "idempotencyKey": {"$ref": "#/definitions/receiptID"}
+      }
+    },
+    "apiStatement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["originTenant", "publisher", "artifactSha256", "sourceRepository", "sourceRevision", "format", "componentDigests", "signerKeyId", "signature", "expiresAt"],
+      "properties": {
+        "originTenant": {"$ref": "#/definitions/tenant"},
+        "publisher": {"$ref": "#/definitions/publisher"},
+        "artifactSha256": {"$ref": "#/definitions/digest"},
+        "sourceRepository": {"type": "string", "format": "uri", "minLength": 1, "maxLength": 512},
+        "sourceRevision": {"type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$", "minLength": 40, "maxLength": 64},
+        "format": {"$ref": "#/definitions/format"},
+        "componentDigests": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"$ref": "#/definitions/digest"}},
+        "signerKeyId": {"$ref": "#/definitions/keyID"},
+        "signature": {"$ref": "#/definitions/signature"},
+        "expiresAt": {"$ref": "#/definitions/timestamp"}
+      }
+    },
+    "apiRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mutation", "statement"],
+      "properties": {
+        "mutation": {"$ref": "#/definitions/apiMutation"},
+        "statement": {"$ref": "#/definitions/apiStatement"}
+      }
+    }
+  }
+}

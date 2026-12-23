@@ -1,0 +1,6 @@
+{
+  "processor_class": "FixtureProcessor",
+  "feature_extractor_type": "FixtureFeatureExtractor",
+  "sampling_rate": 16000,
+  "return_attention_mask": true
+}
